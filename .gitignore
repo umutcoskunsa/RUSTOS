@@ -6,3 +6,6 @@ build/
 *.iso
 target/
 .DS_Store
+
+# rustc internal compiler error dumps
+rustc-ice-*.txt

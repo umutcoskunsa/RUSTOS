@@ -74,15 +74,11 @@ pub fn init() {
         // 6. Allocate Receive (RX) Buffer (12KB contiguous physical memory)
         // RTL8139 RCR supports 8K + 16 bytes. We allocate 3 frames (12KB).
         let rx_phys_addr = {
-            use x86_64::structures::paging::FrameAllocator;
             let mut allocator = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
             let alloc_ref = allocator.as_mut().expect("No Frame Allocator");
-            
-            let frame1 = alloc_ref.allocate_frame().unwrap();
-            let _frame2 = alloc_ref.allocate_frame().unwrap(); // Assuming contiguous
-            let _frame3 = alloc_ref.allocate_frame().unwrap(); // Assuming contiguous
-            
-            frame1.start_address().as_u64()
+            // The NIC DMAs into this buffer, so it must be physically contiguous
+            let frame = alloc_ref.allocate_contiguous(3).expect("No contiguous frames for RX buffer");
+            frame.start_address().as_u64()
         };
         
         unsafe {

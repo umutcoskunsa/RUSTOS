@@ -16,6 +16,9 @@ pub struct PerCpu {
     pub tss_ptr:      u64, // Offset 16: pointer to this CPU's TSS
     pub current_pid:  usize, // Offset 24
     pub shell_rsp:    u64, // Offset 32
+    /// Process this CPU switched away from at its last schedule; its kernel
+    /// stack is released (on_cpu cleared) at the next schedule.
+    pub left_pid:     usize, // Offset 40
 }
 
 pub const MSR_GS_BASE: u32 = 0xC0000101;
@@ -127,6 +130,7 @@ pub fn init() {
             tss_ptr,
             current_pid: 0,
             shell_rsp: 0,
+            left_pid: 0,
         }));
         let addr = per_cpu as *const _ as u64;
         

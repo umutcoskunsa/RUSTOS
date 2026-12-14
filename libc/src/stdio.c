@@ -6,11 +6,11 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <fcntl.h>
 
 /* Raw syscall wrappers from syscall.S */
 extern long write(int fd, const void *buf, size_t count);
 extern long read(int fd, void *buf, size_t count);
-extern int open(const char *name, int flags);
 extern int close(int fd);
 extern long lseek(int fd, long offset, int whence);
 extern int unlink(const char *name);
@@ -79,9 +79,16 @@ int fgetc(FILE *stream) {
 /* ------------------------------------------------------------------ */
 
 FILE *fopen(const char *path, const char *mode) {
-    int fd = open(path, 0); // Our current 'open' ignores flags and just reads
+    int plus = strchr(mode, '+') != NULL;
+    int flags;
+    switch (mode[0]) {
+    case 'r': flags = plus ? O_RDWR : O_RDONLY; break;
+    case 'w': flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_TRUNC; break;
+    case 'a': flags = (plus ? O_RDWR : O_WRONLY) | O_CREAT | O_APPEND; break;
+    default:  return NULL;
+    }
+    int fd = open(path, flags);
     if (fd < 0) {
-        printf("libc: fopen failed for '%s'\n", path);
         return NULL;
     }
 

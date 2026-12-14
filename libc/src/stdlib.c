@@ -12,7 +12,6 @@ int errno = 0;
 extern void _exit(int status) __attribute__((noreturn));
 
 void exit(int status) {
-    printf("libc: exit(%d) called\n", status);
     _exit(status);
 }
 

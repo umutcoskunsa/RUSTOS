@@ -52,6 +52,10 @@ lazy_static! {
             idt[InterruptIndex::Timer.as_usize()].set_handler_addr(
                 x86_64::VirtAddr::new(timer_interrupt_handler_asm as usize as u64)
             );
+            // Kernel-only (DPL 0): Ring 3 code executing `int 0x81` gets a #GP
+            idt[crate::process::YIELD_VECTOR as usize].set_handler_addr(
+                x86_64::VirtAddr::new(yield_handler_asm as usize as u64)
+            );
         }
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
         idt[InterruptIndex::Network.as_usize()].set_handler_fn(network_interrupt_handler);
@@ -70,6 +74,19 @@ core::arch::global_asm!(include_str!("context_switch.s"));
 
 unsafe extern "C" {
     fn timer_interrupt_handler_asm();
+    fn yield_handler_asm();
+}
+
+/// A fault in a user process kills that process instead of the kernel.
+/// Faults on user addresses while the kernel is serving that process's
+/// syscall (a bad pointer argument) are treated the same way.
+fn kill_faulting_process(stack_frame: &InterruptStackFrame, what: &str, user_address_fault: bool) {
+    let from_user = stack_frame.code_segment & 3 == 3;
+    let pid = crate::process::current_pid();
+    if pid != 0 && (from_user || user_address_fault) {
+        println!("Process {} killed: {} at {:?}", pid, what, stack_frame.instruction_pointer);
+        crate::process::exit_current(crate::process::SIGSEGV);
+    }
 }
 
 extern "x86-interrupt" fn keyboard_interrupt_handler(
@@ -115,6 +132,7 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     error_code: u64,
 ) {
     use crate::serial_println;
+    kill_faulting_process(&stack_frame, "general protection fault", false);
     serial_println!("EXCEPTION: GENERAL PROTECTION FAULT");
     serial_println!("Error Code: {}", error_code);
     serial_println!("RIP: {:?}", stack_frame.instruction_pointer);
@@ -122,12 +140,6 @@ extern "x86-interrupt" fn general_protection_fault_handler(
     serial_println!("RFLAGS: {:#x}", stack_frame.cpu_flags);
     serial_println!("RSP: {:?}", stack_frame.stack_pointer);
     serial_println!("SS:  {:#x}", stack_frame.stack_segment);
-    
-    unsafe extern "C" {
-        static context_switch_iretq: u8;
-    }
-    let iretq_addr = unsafe { &context_switch_iretq as *const _ as u64 };
-    serial_println!("IRETQ Address: {:#x}", iretq_addr);
     
     panic!("GENERAL PROTECTION FAULT");
 }
@@ -137,6 +149,7 @@ use x86_64::structures::idt::PageFaultErrorCode;
 extern "x86-interrupt" fn invalid_opcode_handler(
     stack_frame: InterruptStackFrame)
 {
+    kill_faulting_process(&stack_frame, "invalid opcode", false);
     panic!("EXCEPTION: INVALID OPCODE at {:?}\n{:#?}", 
         stack_frame.instruction_pointer, stack_frame);
 }
@@ -146,6 +159,9 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     use x86_64::registers::control::Cr2;
+
+    let addr = Cr2::read().as_u64();
+    kill_faulting_process(&stack_frame, "page fault", crate::vm::is_user_range(addr, 1));
 
     println!("EXCEPTION: PAGE FAULT");
     println!("Accessed Address: {:?}", Cr2::read());

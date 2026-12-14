@@ -1,9 +1,9 @@
-/// ELF64 binary loader - parses standard ELF executables and loads them into memory.
+/// ELF64 binary parser - validates standard ELF executables and lists their
+/// loadable segments. The process loader copies the segments into a new
+/// address space (see process::build_image).
 /// Supports: ET_EXEC (static executable), PT_LOAD segments, x86_64 only.
 /// Does NOT support: dynamic linking (DT_INTERP), relocations, or 32-bit ELF.
-
-// User programs load at the Linux-compatible base address
-pub const USER_LOAD_BASE: u64 = 0x40_0000;
+use alloc::vec::Vec;
 
 // ELF magic and constants
 const ELF_MAGIC:   [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -11,9 +11,11 @@ const ELFCLASS64:  u8  = 2;
 const ELFDATA2LSB: u8  = 1;   // Little-endian
 const EM_X86_64:   u16 = 62;  // 0x3E
 const PT_LOAD:     u32 = 1;
+const PT_INTERP:   u32 = 3;
 
 /// ELF64 File Header (64 bytes)
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Elf64Header {
     pub e_ident:      [u8; 16],
     pub e_type:       u16,
@@ -31,11 +33,9 @@ pub struct Elf64Header {
     pub e_shstrndx:   u16,
 }
 
-// Public aliases used by process::mod
-pub use Elf64Header as Elf64HeaderPub;
-
 /// ELF64 Program Header (56 bytes)
 #[repr(C)]
+#[derive(Clone, Copy)]
 pub struct Elf64ProgramHeader {
     pub p_type:   u32,
     pub p_flags:  u32,
@@ -47,9 +47,7 @@ pub struct Elf64ProgramHeader {
     pub p_align:  u64,
 }
 
-pub use Elf64ProgramHeader as Elf64ProgramHeaderPub;
-
-/// Possible errors from ELF loading
+/// Possible errors from ELF parsing
 #[derive(Debug)]
 pub enum ElfError {
     TooSmall,
@@ -62,41 +60,32 @@ pub enum ElfError {
     SegmentOutOfBounds,
 }
 
-/// Validate and parse an ELF64 binary.
-/// Returns the virtual entry point address on success.
-///
-/// The bytes are loaded directly into their virtual addresses; the caller
-/// must ensure those pages are writable (they will be mapped by the process
-/// page table setup before this is called).
-pub fn load(bytes: &[u8]) -> Result<u64, ElfError> {
+/// A PT_LOAD segment: copy `filesz` bytes from `offset` in the file to `vaddr`,
+/// then zero up to `memsz`.
+pub struct Segment {
+    pub vaddr:  u64,
+    pub offset: u64,
+    pub filesz: u64,
+    pub memsz:  u64,
+}
+
+pub struct ElfInfo {
+    pub entry: u64,
+    pub segments: Vec<Segment>,
+}
+
+/// Validate an ELF64 executable and return its entry point and loadable segments.
+pub fn parse(bytes: &[u8]) -> Result<ElfInfo, ElfError> {
     if bytes.len() < core::mem::size_of::<Elf64Header>() {
         return Err(ElfError::TooSmall);
     }
+    // File buffers have no alignment guarantee, so read headers unaligned
+    let hdr = unsafe { core::ptr::read_unaligned(bytes.as_ptr() as *const Elf64Header) };
 
-    // Safety: we just checked the buffer is large enough
-    let hdr = unsafe { &*(bytes.as_ptr() as *const Elf64Header) };
-
-    // Validate magic
-    if hdr.e_ident[..4] != ELF_MAGIC { 
-        crate::serial_println!("ELF: Bad Magic: {:x?}", &hdr.e_ident[..4]);
-        return Err(ElfError::BadMagic); 
-    }
-    if hdr.e_ident[4] != ELFCLASS64  { 
-        crate::serial_println!("ELF: Not 64-bit: {}", hdr.e_ident[4]);
-        return Err(ElfError::Not64Bit); 
-    }
-    if hdr.e_ident[5] != ELFDATA2LSB { 
-        crate::serial_println!("ELF: Not Little Endian: {}", hdr.e_ident[5]);
-        return Err(ElfError::NotLittleEndian); 
-    }
-    if hdr.e_machine != EM_X86_64    { 
-        crate::serial_println!("ELF: Not X86_64: {}", hdr.e_machine);
-        return Err(ElfError::NotX86_64); 
-    }
-
-    // Reject dynamic executables (require an interpreter / dynamic linker)
-    // Type 3 = ET_DYN, but PIE executables also use ET_DYN - we accept both
-    // as long as there is no PT_INTERP segment (checked below)
+    if hdr.e_ident[..4] != ELF_MAGIC     { return Err(ElfError::BadMagic); }
+    if hdr.e_ident[4] != ELFCLASS64      { return Err(ElfError::Not64Bit); }
+    if hdr.e_ident[5] != ELFDATA2LSB     { return Err(ElfError::NotLittleEndian); }
+    if hdr.e_machine != EM_X86_64        { return Err(ElfError::NotX86_64); }
 
     let ph_offset  = hdr.e_phoff as usize;
     let ph_entsize = hdr.e_phentsize as usize;
@@ -105,59 +94,35 @@ pub fn load(bytes: &[u8]) -> Result<u64, ElfError> {
     if ph_entsize < core::mem::size_of::<Elf64ProgramHeader>() {
         return Err(ElfError::BadProgramHeader);
     }
-    if ph_offset + ph_entsize * ph_count > bytes.len() {
+    let ph_end = ph_entsize.checked_mul(ph_count).and_then(|n| n.checked_add(ph_offset));
+    if ph_end.map_or(true, |end| end > bytes.len()) {
         return Err(ElfError::BadProgramHeader);
     }
 
-    // First pass: reject dynamic (PT_INTERP) segments
+    let mut segments = Vec::new();
     for i in 0..ph_count {
-        let ph = ph_at(bytes, ph_offset, ph_entsize, i);
-        if ph.p_type == 3 { // PT_INTERP
-            crate::serial_println!("ELF: Dynamic (PT_INTERP) not supported");
-            return Err(ElfError::DynamicNotSupported);
-        }
-    }
-
-    // Second pass: load PT_LOAD segments
-    for i in 0..ph_count {
-        let ph = ph_at(bytes, ph_offset, ph_entsize, i);
-        if ph.p_type != PT_LOAD { continue; }
-
-        let file_off = ph.p_offset as usize;
-        let filesz   = ph.p_filesz as usize;
-        let memsz    = ph.p_memsz  as usize;
-        let vaddr    = ph.p_vaddr  as usize;
-
-        if file_off + filesz > bytes.len() {
-            return Err(ElfError::SegmentOutOfBounds);
-        }
-
-        // Write file bytes to virtual address
-        // Safety: vaddr is a user-space virtual address that the caller has
-        // mapped as writable before calling load().
-        unsafe {
-            let dst = vaddr as *mut u8;
-            core::ptr::copy_nonoverlapping(bytes[file_off..].as_ptr(), dst, filesz);
-            // Zero-fill BSS (.bss section is memsz - filesz bytes of zeros)
-            if memsz > filesz {
-                core::ptr::write_bytes(dst.add(filesz), 0, memsz - filesz);
+        let ph = unsafe {
+            core::ptr::read_unaligned(bytes[ph_offset + i * ph_entsize..].as_ptr() as *const Elf64ProgramHeader)
+        };
+        match ph.p_type {
+            // Reject dynamic executables (they need an interpreter / dynamic linker)
+            PT_INTERP => return Err(ElfError::DynamicNotSupported),
+            PT_LOAD => {
+                let file_end = ph.p_offset.checked_add(ph.p_filesz);
+                if file_end.map_or(true, |end| end > bytes.len() as u64) || ph.p_filesz > ph.p_memsz {
+                    return Err(ElfError::SegmentOutOfBounds);
+                }
+                segments.push(Segment {
+                    vaddr: ph.p_vaddr,
+                    offset: ph.p_offset,
+                    filesz: ph.p_filesz,
+                    memsz: ph.p_memsz,
+                });
             }
+            _ => {}
         }
-
-        crate::serial_println!(
-            "ELF: Loaded segment {}: vaddr={:#x} filesz={} memsz={}",
-            i, vaddr, filesz, memsz
-        );
     }
-
-    crate::serial_println!("ELF: Entry point = {:#x}", hdr.e_entry);
-    Ok(hdr.e_entry)
-}
-
-/// Helper: get a reference to the i-th program header
-fn ph_at(bytes: &[u8], ph_offset: usize, ph_entsize: usize, i: usize) -> &Elf64ProgramHeader {
-    let off = ph_offset + i * ph_entsize;
-    unsafe { &*(bytes[off..].as_ptr() as *const Elf64ProgramHeader) }
+    Ok(ElfInfo { entry: hdr.e_entry, segments })
 }
 
 /// Check if a byte slice starts with the ELF magic bytes.

@@ -1,12 +1,33 @@
 use alloc::vec::Vec;
 use alloc::string::String;
 use alloc::sync::Arc;
+use alloc::boxed::Box;
 use spin::Mutex;
 use alloc::collections::BTreeMap;
 use lazy_static::lazy_static;
 
 pub mod fat32;
 pub mod ext2;
+
+/// The identity a filesystem operation is performed as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Creds {
+    pub uid: u16,
+    pub gid: u16,
+}
+
+impl Creds {
+    pub const ROOT: Creds = Creds { uid: 0, gid: 0 };
+}
+
+/// A file opened for reading. Reads go to the disk on demand instead of
+/// loading the whole file into memory.
+pub trait OpenFile: Send {
+    fn size(&self) -> u64;
+    /// Read up to `buf.len()` bytes at `offset`. Returns the number of bytes read
+    /// (0 at end of file).
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize;
+}
 
 /// The VFS Trait that all filesystem drivers must implement.
 pub trait FileSystem: Send + Sync {
@@ -22,23 +43,56 @@ pub trait FileSystem: Send + Sync {
     fn analyze_fragmentation(&self) -> String {
         String::from("Fragmentation analysis not supported on this filesystem.")
     }
+    /// Open a file for streaming reads. Drivers that do not support it return
+    /// None and the VFS falls back to reading the whole file.
+    fn open_read(self: Arc<Self>, _path: &str, _uid: u16, _gid: u16) -> Option<Box<dyn OpenFile>> {
+        None
+    }
+    /// Whether `path` names a directory.
+    fn is_dir(&self, path: &str, _uid: u16, _gid: u16) -> bool {
+        path == "/"
+    }
+    /// Whether the caller may write `path` (checked when a file is opened for
+    /// writing, since the data only reaches the disk when it is closed).
+    fn can_write(&self, _path: &str, _uid: u16, _gid: u16) -> bool {
+        true
+    }
+}
+
+/// A whole file held in memory (fallback for drivers without `open_read`).
+struct MemFile(Vec<u8>);
+
+impl OpenFile for MemFile {
+    fn size(&self) -> u64 { self.0.len() as u64 }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let data = &self.0;
+        if offset >= data.len() as u64 { return 0; }
+        let start = offset as usize;
+        let n = core::cmp::min(buf.len(), data.len() - start);
+        buf[..n].copy_from_slice(&data[start..start + n]);
+        n
+    }
+}
+
+/// Identity and working directory of the kernel console (the code running as PID 0).
+pub struct KernelContext {
+    pub creds: Creds,
+    pub cwd: String,
 }
 
 lazy_static! {
     /// Global registry of mounted filesystems.
     static ref MOUNTS: Mutex<BTreeMap<String, Arc<dyn FileSystem>>> = Mutex::new(BTreeMap::new());
 
-    /// Simulated current process context
-    pub static ref CURRENT_UID: Mutex<u16> = Mutex::new(0); // Default to root
-    pub static ref CURRENT_GID: Mutex<u16> = Mutex::new(0);
+    /// Used for filesystem calls made by the kernel console itself (no process).
+    pub static ref KERNEL_CONTEXT: Mutex<KernelContext> =
+        Mutex::new(KernelContext { creds: Creds::ROOT, cwd: String::from("/") });
 }
-
-// ... init stays similar but might need tweaks ...
 
 /// Initialize the VFS and mount the boot partition.
 pub fn init() {
     let mut mounts = MOUNTS.lock();
-    
+
     // Mount root FAT32 (Still assuming Disk 0 for now)
     mounts.insert(String::from("/"), Arc::new(fat32::Fat32Fs::new()));
     crate::serial_println!("VFS: Root filesystem (FAT32) mounted at /");
@@ -68,127 +122,155 @@ pub fn init() {
     }
 }
 
-/// Helper to find the longest matching mount point for a given path.
-fn find_mount(path: &str) -> (String, Arc<dyn FileSystem>) {
-    let mounts = MOUNTS.lock();
-    
-    // Ensure the path starts with a / for matching
-    let abs_path = if path.starts_with('/') {
-        String::from(path)
-    } else {
-        alloc::format!("/{}", path)
-    };
-    
-    // Find the longest key that is a prefix of abs_path
-    let mut best_prefix = String::from("/");
-    let mut best_fs = mounts.get("/").expect("Root FS not mounted").clone();
-    
-    for (prefix, fs) in mounts.iter() {
-        if abs_path.starts_with(prefix) && prefix.len() > best_prefix.len() {
-            best_prefix = prefix.clone();
-            best_fs = fs.clone();
+/// Credentials and working directory of whoever is calling: the current process
+/// on this CPU, or the kernel console.
+pub fn current_context() -> (Creds, String) {
+    let pid = crate::gdt::get_per_cpu().current_pid;
+    if pid != 0 {
+        let found = x86_64::instructions::interrupts::without_interrupts(|| {
+            crate::process::PROCESS_TABLE.lock().iter()
+                .find(|p| p.pid == pid)
+                .map(|p| (Creds { uid: p.uid, gid: p.gid }, p.cwd.clone()))
+        });
+        if let Some(ctx) = found {
+            return ctx;
         }
     }
-    
-    (best_prefix, best_fs)
+    let k = KERNEL_CONTEXT.lock();
+    (k.creds, k.cwd.clone())
 }
 
-/// Helper to get the relative path within a filesystem.
-fn get_rel_path(path: &str, mount_path: &str) -> String {
-    let abs_path = if path.starts_with('/') {
-        String::from(path)
-    } else {
-        alloc::format!("/{}", path)
-    };
-
-    let mut rel = &abs_path[mount_path.len()..];
-    if rel.starts_with('/') {
-        rel = &rel[1..];
+/// Make `path` absolute (relative to `cwd`) and normalize `.`, `..` and repeated slashes.
+pub fn normalize(cwd: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", cwd, path) };
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { parts.pop(); }
+            p => parts.push(p),
+        }
     }
-    if rel.is_empty() {
-        String::from("/")
-    } else {
-        String::from(rel)
-    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    out
 }
 
-// --- Public VFS API (Routing to appropriate mounts with current context) ---
+/// Absolute path of `path` for the current caller.
+pub fn absolute(path: &str) -> String {
+    let (_, cwd) = current_context();
+    normalize(&cwd, path)
+}
+
+/// Find the mount for an absolute path and the path relative to that mount.
+fn route(abs_path: &str) -> (Arc<dyn FileSystem>, String) {
+    let mounts = MOUNTS.lock();
+
+    // Longest mount prefix that matches on a path-component boundary
+    let mut best_prefix = "/";
+    for prefix in mounts.keys() {
+        let matches = abs_path == prefix.as_str()
+            || (abs_path.starts_with(prefix.as_str())
+                && abs_path.as_bytes().get(prefix.len()) == Some(&b'/'));
+        if matches && prefix.len() > best_prefix.len() {
+            best_prefix = prefix.as_str();
+        }
+    }
+    let fs = mounts.get(best_prefix).expect("Root FS not mounted").clone();
+
+    let rel = abs_path[best_prefix.len()..].trim_start_matches('/');
+    let rel = if rel.is_empty() { String::from("/") } else { String::from(rel) };
+    (fs, rel)
+}
+
+/// Resolve `path` for the current caller: (filesystem, relative path, creds).
+fn resolve(path: &str) -> (Arc<dyn FileSystem>, String, Creds) {
+    let (creds, cwd) = current_context();
+    let (fs, rel) = route(&normalize(&cwd, path));
+    (fs, rel, creds)
+}
+
+// --- Public VFS API (paths are relative to the caller's cwd, checked with its creds) ---
 
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.read_file(&rel, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.read_file(&rel, c.uid, c.gid)
+}
+
+/// Open a file for streaming reads.
+pub fn open_read(path: &str) -> Option<Box<dyn OpenFile>> {
+    let (fs, rel, c) = resolve(path);
+    if let Some(file) = fs.clone().open_read(&rel, c.uid, c.gid) {
+        return Some(file);
+    }
+    let data = fs.read_file(&rel, c.uid, c.gid)?;
+    Some(Box::new(MemFile(data)))
 }
 
 pub fn write_file(path: &str, data: &[u8]) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.write_file(&rel, data, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.write_file(&rel, data, c.uid, c.gid)
+}
+
+/// Write an absolute path with explicit credentials (used when flushing open
+/// files, which may happen outside the owning process's context).
+pub fn write_file_as(abs_path: &str, data: &[u8], creds: Creds) -> bool {
+    let (fs, rel) = route(abs_path);
+    fs.write_file(&rel, data, creds.uid, creds.gid)
 }
 
 pub fn delete_file(path: &str) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.delete_file(&rel, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.delete_file(&rel, c.uid, c.gid)
 }
 
 pub fn rename_file(old_path: &str, new_path: &str) -> bool {
-    let (mount_path, fs) = find_mount(old_path);
-    let old_rel = get_rel_path(old_path, &mount_path);
-    let new_rel = get_rel_path(new_path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.rename_file(&old_rel, &new_rel, uid, gid)
+    let (creds, cwd) = current_context();
+    let (fs, old_rel) = route(&normalize(&cwd, old_path));
+    let (new_fs, new_rel) = route(&normalize(&cwd, new_path));
+    if !Arc::ptr_eq(&fs, &new_fs) {
+        return false; // no cross-filesystem renames
+    }
+    fs.rename_file(&old_rel, &new_rel, creds.uid, creds.gid)
 }
 
 pub fn list_dir(path: &str) -> Vec<String> {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.list_dir(&rel, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.list_dir(&rel, c.uid, c.gid)
+}
+
+pub fn is_dir(path: &str) -> bool {
+    let (fs, rel, c) = resolve(path);
+    fs.is_dir(&rel, c.uid, c.gid)
+}
+
+pub fn can_write(path: &str) -> bool {
+    let (fs, rel, c) = resolve(path);
+    fs.can_write(&rel, c.uid, c.gid)
 }
 
 pub fn create_dir(path: &str) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.create_dir(&rel, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.create_dir(&rel, c.uid, c.gid)
 }
 
 pub fn create_symlink(path: &str, target: &str) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.create_symlink(&rel, target, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.create_symlink(&rel, target, c.uid, c.gid)
 }
 
 pub fn chmod(path: &str, mode: u16) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.chmod(&rel, mode, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.chmod(&rel, mode, c.uid, c.gid)
 }
 
 pub fn chown(path: &str, new_uid: u16, new_gid: u16) -> bool {
-    let (mount_path, fs) = find_mount(path);
-    let rel = get_rel_path(path, &mount_path);
-    let uid = *CURRENT_UID.lock();
-    let gid = *CURRENT_GID.lock();
-    fs.chown(&rel, new_uid, new_gid, uid, gid)
+    let (fs, rel, c) = resolve(path);
+    fs.chown(&rel, new_uid, new_gid, c.uid, c.gid)
 }
 
 pub fn analyze_fragmentation(path: &str) -> String {
-    let (_, fs) = find_mount(path);
+    let (fs, _, _) = resolve(path);
     fs.analyze_fragmentation()
 }
 

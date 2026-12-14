@@ -6,12 +6,16 @@
 ;   Syscall #:  rax
 ;   Return:     rax
 ;
-; Our kernel syscall numbers (Linux-compatible subset):
-;   0  = read   1  = write  2  = open
-;   3  = close  8  = lseek  9  = mmap
-;   12 = brk    22 = pipe   39 = getpid
-;   60 = exit   62 = kill   
-;   400 = spawn (custom)
+; The kernel preserves every register except rax, rcx and r11, and returns -1
+; on error. Syscall numbers follow Linux where one exists:
+;   0  = read    1  = write   2  = open    3  = close   8  = lseek
+;   9  = mmap    12 = brk     22 = pipe    24 = sched_yield
+;   33 = dup2    39 = getpid  57 = fork    59 = execve  60 = exit
+;   61 = wait4   62 = kill    79 = getcwd  80 = chdir   82 = rename
+;   87 = unlink  102 = getuid 104 = getgid 105 = setuid 106 = setgid
+;   110 = getppid
+; Custom: 40 = getkey, 41 = screen_blit, 42 = getticks, 400 = spawn,
+;         401 = listdir
 ; =============================================================================
 
 section .text
@@ -64,29 +68,70 @@ syscall6:
     syscall
     ret
 
+; Wrappers whose C arguments already sit in rdi, rsi, rdx
+%macro SIMPLE_SYSCALL 2
+global %1
+%1:
+    mov rax, %2
+    syscall
+    ret
+%endmacro
+
 ; =============================================================================
 ; Standard POSIX wrappers
 ; =============================================================================
 
-; ssize_t write(int fd, const void *buf, size_t count)
-global write
-write:
-    mov rax, 1
+SIMPLE_SYSCALL write, 1           ; ssize_t write(int fd, const void *buf, size_t count)
+SIMPLE_SYSCALL read, 0            ; ssize_t read(int fd, void *buf, size_t count)
+SIMPLE_SYSCALL brk, 12            ; void *brk(long addr) — returns the new break
+SIMPLE_SYSCALL getpid, 39         ; int getpid(void)
+SIMPLE_SYSCALL getppid, 110       ; int getppid(void)
+SIMPLE_SYSCALL close, 3           ; int close(int fd)
+SIMPLE_SYSCALL lseek, 8           ; long lseek(int fd, long offset, int whence)
+SIMPLE_SYSCALL fork, 57           ; int fork(void)
+SIMPLE_SYSCALL execve, 59         ; int execve(const char *path, char *const argv[], char *const envp[])
+SIMPLE_SYSCALL waitpid, 61        ; int waitpid(int pid, int *status, int options)
+SIMPLE_SYSCALL pipe, 22           ; int pipe(int fds[2])
+SIMPLE_SYSCALL dup2, 33           ; int dup2(int oldfd, int newfd)
+SIMPLE_SYSCALL chdir, 80          ; int chdir(const char *path)
+SIMPLE_SYSCALL getuid, 102        ; int getuid(void)
+SIMPLE_SYSCALL getgid, 104        ; int getgid(void)
+SIMPLE_SYSCALL setuid, 105        ; int setuid(int uid)
+SIMPLE_SYSCALL setgid, 106        ; int setgid(int gid)
+SIMPLE_SYSCALL sched_yield, 24    ; int sched_yield(void)
+SIMPLE_SYSCALL kill, 62           ; int kill(int pid)
+
+; int execv(const char *path, char *const argv[])
+global execv
+execv:
+    xor edx, edx                  ; envp = NULL
+    mov rax, 59
     syscall
     ret
 
-; ssize_t read(int fd, void *buf, size_t count)
-global read
-read:
-    mov rax, 0
+; int wait(int *status) — waitpid(-1, status, 0)
+global $wait            ; "$" escapes the WAIT mnemonic
+$wait:
+    mov rsi, rdi
+    mov rdi, -1
+    xor edx, edx
+    mov rax, 61
     syscall
     ret
 
-; void *brk(long addr) — extends heap break (our sbrk handler)
-global brk
-brk:
-    mov rax, 12
+; char *getcwd(char *buf, size_t size) — returns buf, or NULL on error
+global getcwd
+getcwd:
+    push rdi
+    mov rax, 79
     syscall
+    pop rdi
+    test rax, rax
+    js .fail
+    mov rax, rdi
+    ret
+.fail:
+    xor eax, eax
     ret
 
 ; void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
@@ -101,13 +146,6 @@ mmap:
     syscall
     ret
 
-; int getpid(void)
-global getpid
-getpid:
-    mov rax, 39
-    syscall
-    ret
-
 ; void _exit(int status) — raw exit without atexit handlers
 global _exit
 _exit:
@@ -115,34 +153,40 @@ _exit:
     syscall
     ud2              ; should not reach here
 
-; int open(const char *name, int flags, ...)
-global open
-open:
-    ; We currently ignore flags, kernel expects: rdi=name, rsi=len
-    ; We need to calculate length of name
+; Helper: rsi = strlen(rdi). Clobbers rax, rcx; preserves rdi.
+%macro STRLEN_RDI_TO_RSI 0
     push rdi
     xor al, al
     mov rcx, -1
     repne scasb
     not rcx
     dec rcx
-    mov rsi, rcx   ; len
-    pop rdi        ; name
+    mov rsi, rcx
+    pop rdi
+%endmacro
+
+; int open(const char *name, int flags, ...)
+; Kernel expects: rdi=name, rsi=len, rdx=flags
+global open
+open:
+    mov rdx, rsi   ; flags
+    STRLEN_RDI_TO_RSI
     mov rax, 2
     syscall
     ret
 
-; int close(int fd)
-global close
-close:
-    mov rax, 3
+; int spawn(const char *path) — start a program; returns its PID
+global spawn
+spawn:
+    STRLEN_RDI_TO_RSI
+    mov rax, 400
     syscall
     ret
 
-; long lseek(int fd, long offset, int whence)
-global lseek
-lseek:
-    mov rax, 8
+; long listdir(const char *path, char *buf, size_t len)
+global listdir
+listdir:
+    mov rax, 401
     syscall
     ret
 
@@ -170,14 +214,7 @@ getticks:
 ; int unlink(const char *name)
 global unlink
 unlink:
-    push rdi
-    xor al, al
-    mov rcx, -1
-    repne scasb
-    not rcx
-    dec rcx
-    mov rsi, rcx   ; len
-    pop rdi        ; name
+    STRLEN_RDI_TO_RSI
     mov rax, 87
     syscall
     ret
@@ -185,16 +222,8 @@ unlink:
 ; int rename(const char *oldname, const char *newname)
 global rename
 rename:
-    push rsi       ; Save newname
-    push rdi       ; Save oldname
-    xor al, al
-    mov rcx, -1
-    repne scasb
-    not rcx
-    dec rcx
-    mov rsi, rcx   ; old_len
-    pop rdi        ; old_name
-    pop rdx        ; new_name
+    mov rdx, rsi   ; new_name (NUL-terminated)
+    STRLEN_RDI_TO_RSI
     mov rax, 82
     syscall
     ret

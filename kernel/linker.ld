@@ -22,6 +22,9 @@ SECTIONS {
     }
     _bss_end = .;
 
+    /* First byte after the loaded kernel image; physical frames start above it */
+    _kernel_end = .;
+
     /DISCARD/ : {
         *(.eh_frame)
         *(.comment)

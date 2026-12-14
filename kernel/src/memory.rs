@@ -1,5 +1,5 @@
 use x86_64::{
-    structures::paging::{FrameAllocator, PhysFrame, Size4KiB, RecursivePageTable},
+    structures::paging::{FrameAllocator, FrameDeallocator, PhysFrame, Size4KiB, RecursivePageTable},
     PhysAddr,
 };
 use spin::Mutex;
@@ -7,7 +7,25 @@ use lazy_static::lazy_static;
 
 lazy_static! {
     pub static ref GLOBAL_MAPPER: Mutex<Option<RecursivePageTable<'static>>> = Mutex::new(None);
-    pub static ref GLOBAL_FRAME_ALLOCATOR: Mutex<Option<BootFrameAllocator>> = Mutex::new(None);
+    pub static ref GLOBAL_FRAME_ALLOCATOR: Mutex<Option<BitmapFrameAllocator>> = Mutex::new(None);
+}
+
+/// Physical address of the boot PML4 built by stage2 (kernel-only address space).
+pub const KERNEL_PML4: u64 = 0x70000;
+
+/// stage2 identity maps the first 1GB with 2MB pages, so every physical address
+/// below this limit is also a valid kernel virtual address. The frame allocator
+/// only hands out frames below it, which lets the kernel read and write any frame
+/// (page tables, user pages) directly.
+pub const PHYS_LIMIT: u64 = 1 << 30;
+
+const MAX_FRAMES: usize = (PHYS_LIMIT / 4096) as usize;
+
+/// One bit per 4KiB frame below PHYS_LIMIT; 1 = used/reserved. Lives in .bss.
+static mut FRAME_BITMAP: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
+
+unsafe extern "C" {
+    static _kernel_end: u8;
 }
 
 /// A single entry in the system memory map (E820 format).
@@ -20,69 +38,133 @@ pub struct MemoryMapEntry {
     pub acpi_extended: u32,
 }
 
-/// A FrameAllocator that returns usable frames from the bootloader's memory map.
-pub struct BootFrameAllocator {
-    memory_map: &'static [MemoryMapEntry],
-    current_idx: usize,
-    current_frame: u64,
+/// A bitmap allocator over the usable E820 frames that supports freeing.
+pub struct BitmapFrameAllocator {
+    bitmap: &'static mut [u64; MAX_FRAMES / 64],
+    total: usize,
+    free: usize,
+    next: usize, // word index to resume searching from
 }
 
-impl BootFrameAllocator {
-    /// Create a FrameAllocator from a passed memory map.
+impl BitmapFrameAllocator {
+    /// Build the allocator from the bootloader's memory map.
+    ///
+    /// Everything below the end of the kernel image (and at least the first 2MB:
+    /// BIOS data, AP trampoline, boot page tables and stack) stays reserved.
     ///
     /// # Safety
-    /// The caller must guarantee that the memory map is valid and accurate.
+    /// The caller must guarantee that the memory map is valid and accurate, and
+    /// call this only once.
     pub unsafe fn init(memory_map: &'static [MemoryMapEntry]) -> Self {
-        let mut allocator = BootFrameAllocator {
-            memory_map,
-            current_idx: 0,
-            current_frame: 0,
-        };
-        allocator.advance_to_next_usable();
+        let bitmap = unsafe { &mut *core::ptr::addr_of_mut!(FRAME_BITMAP) };
+        bitmap.fill(u64::MAX);
+
+        let kernel_end = unsafe { core::ptr::addr_of!(_kernel_end) as u64 };
+        let reserved_end = core::cmp::max(0x200000, (kernel_end + 0xFFF) & !0xFFF);
+
+        let mut allocator = BitmapFrameAllocator { bitmap, total: 0, free: 0, next: 0 };
+        for entry in memory_map.iter().filter(|e| e.entry_type == 1) {
+            let start = core::cmp::max((entry.base_addr + 0xFFF) & !0xFFF, reserved_end);
+            let end = core::cmp::min((entry.base_addr + entry.len) & !0xFFF, PHYS_LIMIT);
+            let mut addr = start;
+            while addr < end {
+                let idx = (addr / 4096) as usize;
+                allocator.bitmap[idx / 64] &= !(1u64 << (idx % 64));
+                allocator.total += 1;
+                allocator.free += 1;
+                addr += 4096;
+            }
+        }
+        crate::serial_println!(
+            "MEMORY: Frame allocator: {} usable frames ({} MiB), kernel ends at {:#x}",
+            allocator.total, allocator.total / 256, kernel_end
+        );
         allocator
     }
 
-    /// Advances the internal cursors to the next valid frame space, skipping non-usable parts.
-    fn advance_to_next_usable(&mut self) {
-        const MIN_ALLOC_ADDR: u64 = 0x200000; // 2MB: Skip bootloader, stack, and kernel binary
+    /// Returns (used, total) frame counts.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.total - self.free, self.total)
+    }
 
-        while self.current_idx < self.memory_map.len() {
-            let entry = &self.memory_map[self.current_idx];
-            if entry.entry_type == 1 {
-                if self.current_frame == 0 {
-                    self.current_frame = core::cmp::max(entry.base_addr, MIN_ALLOC_ADDR);
+    fn take(&mut self, idx: usize) -> PhysFrame {
+        self.bitmap[idx / 64] |= 1u64 << (idx % 64);
+        self.free -= 1;
+        PhysFrame::containing_address(PhysAddr::new(idx as u64 * 4096))
+    }
+
+    /// Allocate `count` physically contiguous frames (for DMA buffers).
+    pub fn allocate_contiguous(&mut self, count: usize) -> Option<PhysFrame> {
+        let mut run = 0;
+        for idx in 0..MAX_FRAMES {
+            if self.bitmap[idx / 64] & (1u64 << (idx % 64)) == 0 {
+                run += 1;
+                if run == count {
+                    let first = idx + 1 - count;
+                    for i in first..=idx {
+                        self.take(i);
+                    }
+                    return Some(PhysFrame::containing_address(PhysAddr::new(first as u64 * 4096)));
                 }
-                if self.current_frame < (entry.base_addr + entry.len) {
-                    break;
-                }
+            } else {
+                run = 0;
             }
-            self.current_idx += 1;
-            self.current_frame = 0;
         }
+        None
     }
 }
 
-unsafe impl FrameAllocator<Size4KiB> for BootFrameAllocator {
+unsafe impl FrameAllocator<Size4KiB> for BitmapFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        if self.current_idx >= self.memory_map.len() {
-            return None;
+        let words = self.bitmap.len();
+        for i in 0..words {
+            let w = (self.next + i) % words;
+            if self.bitmap[w] != u64::MAX {
+                let bit = (!self.bitmap[w]).trailing_zeros() as usize;
+                self.next = w;
+                return Some(self.take(w * 64 + bit));
+            }
         }
-
-        let frame = PhysFrame::containing_address(PhysAddr::new(self.current_frame));
-
-        // Advance cursor address
-        self.current_frame += 4096;
-
-        // Verify bounds on current entry
-        let entry = &self.memory_map[self.current_idx];
-        if self.current_frame >= (entry.base_addr + entry.len) {
-            self.current_idx += 1;
-            self.current_frame = 0;
-            self.advance_to_next_usable();
-        }
-
-        Some(frame)
+        None
     }
+}
+
+impl FrameDeallocator<Size4KiB> for BitmapFrameAllocator {
+    unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
+        let idx = (frame.start_address().as_u64() / 4096) as usize;
+        if idx >= MAX_FRAMES || self.bitmap[idx / 64] & (1u64 << (idx % 64)) == 0 {
+            crate::serial_println!("MEMORY: double free of frame {:#x} ignored", frame.start_address().as_u64());
+            return;
+        }
+        self.bitmap[idx / 64] &= !(1u64 << (idx % 64));
+        self.free += 1;
+    }
+}
+
+/// Allocate one zeroed frame and return its physical address.
+pub fn alloc_zeroed_frame() -> Option<u64> {
+    let frame = GLOBAL_FRAME_ALLOCATOR.lock().as_mut()?.allocate_frame()?;
+    let phys = frame.start_address().as_u64();
+    unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, 4096); }
+    Some(phys)
+}
+
+/// Return a frame obtained from `alloc_zeroed_frame` (or the global allocator).
+pub fn free_frame(phys: u64) {
+    if let Some(fa) = GLOBAL_FRAME_ALLOCATOR.lock().as_mut() {
+        unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
+    }
+}
+
+/// Returns (used, total) physical frame counts.
+pub fn frame_stats() -> (usize, usize) {
+    GLOBAL_FRAME_ALLOCATOR.lock().as_ref().map(|fa| fa.stats()).unwrap_or((0, 0))
+}
+
+/// Kernel pointer to a physical address (valid below PHYS_LIMIT via the identity map).
+pub fn phys_to_virt(phys: u64) -> *mut u8 {
+    debug_assert!(phys < PHYS_LIMIT);
+    phys as *mut u8
 }
 
 use x86_64::structures::paging::PageTable;
@@ -109,7 +191,7 @@ pub fn map_identity_region(start_phys: u64, end_phys: u64) {
             let page: Page<x86_64::structures::paging::Size4KiB> = Page::containing_address(VirtAddr::new(addr));
             let frame = PhysFrame::containing_address(PhysAddr::new(addr));
             let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
-            
+
             // map_to might return an error if already mapped, which is fine to ignore for identity
             unsafe {
                 if let Ok(mapper_result) = mapper.map_to(page, frame, flags, frame_alloc) {

@@ -1,26 +1,59 @@
 /// Syscall/SYSRET setup and dispatch.
 /// Configures the IA32_STAR, IA32_LSTAR, and IA32_FMASK MSRs.
+///
+/// ABI (Linux-like): number in RAX, arguments in RDI, RSI, RDX, R10, R8, R9,
+/// result in RAX. Every other register is preserved. Errors return -1 (u64::MAX).
 use core::arch::asm;
+use alloc::string::String;
 use alloc::vec::Vec;
+use x86_64::instructions::interrupts::without_interrupts;
+use crate::ipc::FileDescriptor;
+use crate::process::{self, SyscallFrame, PROCESS_TABLE};
+use crate::vm;
 
 // Syscall numbers (Linux-compatible subset)
-pub const SYS_READ:      u64 = 0;
-pub const SYS_WRITE:     u64 = 1;
-pub const SYS_OPEN:      u64 = 2;   // Linux compatible
-pub const SYS_CLOSE:     u64 = 3;   // Linux compatible
-pub const SYS_LSEEK:     u64 = 8;   // Linux compatible
-pub const SYS_MMAP:      u64 = 9;   // Linux-compatible mmap
-pub const SYS_PIPE:      u64 = 22;
-pub const SYS_GETPID:    u64 = 39;
-pub const SYS_GETKEY:    u64 = 40;  // Custom
-pub const SYS_SCREEN_BLIT: u64 = 41; // Custom
-pub const SYS_GETTICKS:   u64 = 42; // Custom
-pub const SYS_EXIT:      u64 = 60;
-pub const SYS_KILL:      u64 = 62;
-pub const SYS_SBRK:      u64 = 12;  // Linux brk
-pub const SYS_RENAME:    u64 = 82;  // Linux compatible
-pub const SYS_UNLINK:    u64 = 87;  // Linux compatible
-pub const SYS_SPAWN:     u64 = 400; // Custom
+pub const SYS_READ:        u64 = 0;
+pub const SYS_WRITE:       u64 = 1;
+pub const SYS_OPEN:        u64 = 2;   // (path_ptr, path_len, flags)
+pub const SYS_CLOSE:       u64 = 3;
+pub const SYS_LSEEK:       u64 = 8;
+pub const SYS_MMAP:        u64 = 9;   // anonymous only: (addr, len, flags)
+pub const SYS_SBRK:        u64 = 12;  // Linux brk
+pub const SYS_PIPE:        u64 = 22;
+pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_DUP2:        u64 = 33;
+pub const SYS_GETPID:      u64 = 39;
+pub const SYS_GETKEY:      u64 = 40;  // Custom
+pub const SYS_SCREEN_BLIT: u64 = 41;  // Custom
+pub const SYS_GETTICKS:    u64 = 42;  // Custom
+pub const SYS_FORK:        u64 = 57;
+pub const SYS_EXECVE:      u64 = 59;  // (path, argv, envp) - NUL-terminated strings
+pub const SYS_EXIT:        u64 = 60;
+pub const SYS_WAIT4:       u64 = 61;  // (pid, *status, options)
+pub const SYS_KILL:        u64 = 62;
+pub const SYS_GETCWD:      u64 = 79;  // (buf, size) -> length
+pub const SYS_CHDIR:       u64 = 80;
+pub const SYS_RENAME:      u64 = 82;
+pub const SYS_UNLINK:      u64 = 87;
+pub const SYS_GETUID:      u64 = 102;
+pub const SYS_GETGID:      u64 = 104;
+pub const SYS_SETUID:      u64 = 105;
+pub const SYS_SETGID:      u64 = 106;
+pub const SYS_GETPPID:     u64 = 110;
+pub const SYS_SPAWN:       u64 = 400; // Custom: (path_ptr, path_len)
+pub const SYS_LISTDIR:     u64 = 401; // Custom: (path, buf, len) -> '\n'-separated names
+
+const ERR: u64 = u64::MAX;
+
+// open() flags (Linux values)
+const O_ACCMODE: u64 = 3;
+const O_RDONLY:  u64 = 0;
+const O_CREAT:   u64 = 0x40;
+const O_TRUNC:   u64 = 0x200;
+const O_APPEND:  u64 = 0x400;
+
+// wait4() options
+const WNOHANG: u64 = 1;
 
 /// Initialize the SYSCALL/SYSRET mechanism.
 pub fn init() {
@@ -62,38 +95,47 @@ pub fn init() {
 }
 
 /// Raw syscall entry point - naked function to preserve all registers exactly.
+///
+/// Builds a full SyscallFrame (process::SyscallFrame) on the process's kernel
+/// stack. The user RSP is kept in the frame rather than only in the per-CPU
+/// area, because a blocking syscall may yield and resume after other processes
+/// have made syscalls on this CPU (or on a different CPU).
 #[unsafe(naked)]
 unsafe extern "C" fn syscall_handler() {
-    // On SYSCALL entry:
-    //   RAX = syscall number
-    //   RDI = arg1, RSI = arg2, RDX = arg3
-    //   RCX = return RIP (saved by hardware), R11 = saved RFLAGS
-    // We must save/restore everything and call into Rust dispatch.
     core::arch::naked_asm!(
         // 1. Switch to Kernel Stack
         "swapgs",                         // Swap GS with KERNEL_GS_BASE (contains PerCpu ptr)
-        "mov gs:[8], rsp",                // Save user RSP to PerCpu.user_rsp (offset 8)
+        "mov gs:[8], rsp",                // Stash user RSP in PerCpu.user_rsp (offset 8)
         "mov rsp, gs:[0]",                // Load kernel RSP from PerCpu.kernel_stack (offset 0)
         "and rsp, -16",                   // Ensure 16-byte alignment
-        
-        // 2. Save caller-saved registers (on the new KERNEL stack)
-        "push rcx",                       // Hardware saved RIP
-        "push r11",                       // Hardware saved RFLAGS
-        "push rbp",
-        "push rdi", "push rsi", "push rdx",
 
-        // 3. Dispatch to Rust
-        "mov rcx, rax",                   // 4th arg = syscall number
+        // 2. Save the complete user register state (16 qwords keeps 16-byte alignment)
+        "push qword ptr gs:[8]",          // user RSP
+        "push rcx",                       // user RIP (saved by hardware)
+        "push r11",                       // user RFLAGS (saved by hardware)
+        "push rbp", "push rbx",
+        "push r12", "push r13", "push r14", "push r15",
+        "push rdi", "push rsi", "push rdx",
+        "push r10", "push r8", "push r9",
+        "push rax",
+
+        // 3. Dispatch to Rust: dispatch(rdi, rsi, rdx, number, frame)
+        "mov rcx, rax",
+        "mov r8, rsp",
         "call {dispatch}",
-        
-        // 4. Restore registers
+
+        // 4. Restore registers (the frame may have been rewritten by execve)
+        "add rsp, 8",                     // skip saved RAX: RAX holds the return value
+        "pop r9", "pop r8", "pop r10",
         "pop rdx", "pop rsi", "pop rdi",
-        "pop rbp",
+        "pop r15", "pop r14", "pop r13", "pop r12",
+        "pop rbx", "pop rbp",
         "pop r11",
         "pop rcx",
 
         // 5. Switch back to User Stack
-        "mov rsp, gs:[8]",                // Restore user RSP
+        "pop qword ptr gs:[8]",
+        "mov rsp, gs:[8]",
         "swapgs",                         // Restore user GS base
         "sysretq",
         dispatch = sym dispatch,
@@ -101,464 +143,510 @@ unsafe extern "C" fn syscall_handler() {
 }
 
 /// Rust syscall dispatcher - called from the naked handler above.
-extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64) -> u64 {
+extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut SyscallFrame) -> u64 {
+    let frame = unsafe { &mut *frame };
     match number {
-        SYS_READ      => sys_read(arg1, arg2 as *mut u8, arg3),
-        SYS_WRITE     => sys_write(arg1, arg2 as *const u8, arg3),
-        SYS_OPEN      => sys_open(arg1 as *const u8, arg2 as usize),
-        SYS_CLOSE     => sys_close(arg1),
-        SYS_LSEEK     => sys_lseek(arg1, arg2, arg3),
-        SYS_MMAP      => sys_mmap(arg1, arg2, arg3),
-        SYS_SBRK      => sys_sbrk(arg1),
-        SYS_PIPE      => sys_pipe(arg1 as *mut u32),
-        SYS_SPAWN     => sys_spawn(arg1 as *const u8, arg2 as usize),
-        SYS_GETPID    => sys_getpid(),
-        SYS_GETKEY    => sys_getkey(),
-        SYS_SCREEN_BLIT => sys_screen_blit(arg1 as *const u32, arg2 as u32, arg3 as u32),
-        SYS_GETTICKS  => sys_getticks(),
-        SYS_EXIT      => sys_exit(arg1),
-        SYS_KILL      => sys_kill(arg1),
-        SYS_RENAME    => sys_rename(arg1 as *const u8, arg2 as usize, arg3 as *const u8, 0), // simplified
-        SYS_UNLINK    => sys_unlink(arg1 as *const u8, arg2 as usize),
-        _             => u64::MAX, // ENOSYS
+        SYS_READ        => sys_read(arg1, arg2, arg3),
+        SYS_WRITE       => sys_write(arg1, arg2, arg3),
+        SYS_OPEN        => sys_open(arg1, arg2, arg3),
+        SYS_CLOSE       => sys_close(arg1),
+        SYS_LSEEK       => sys_lseek(arg1, arg2, arg3),
+        SYS_MMAP        => sys_mmap(arg1, arg2, arg3),
+        SYS_SBRK        => sys_sbrk(arg1),
+        SYS_PIPE        => sys_pipe(arg1),
+        SYS_SCHED_YIELD => { process::yield_now(); 0 }
+        SYS_DUP2        => sys_dup2(arg1, arg2),
+        SYS_SPAWN       => sys_spawn(arg1, arg2),
+        SYS_FORK        => process::fork_current(frame).map_or(ERR, |pid| pid as u64),
+        SYS_EXECVE      => sys_execve(frame, arg1, arg2),
+        SYS_WAIT4       => sys_wait4(arg1 as i64, arg2, arg3),
+        SYS_GETPID      => process::current_pid() as u64,
+        SYS_GETPPID     => with_current(|p| p.ppid as u64).unwrap_or(ERR),
+        SYS_GETUID      => with_current(|p| p.uid as u64).unwrap_or(ERR),
+        SYS_GETGID      => with_current(|p| p.gid as u64).unwrap_or(ERR),
+        SYS_SETUID      => sys_setid(arg1, true),
+        SYS_SETGID      => sys_setid(arg1, false),
+        SYS_GETCWD      => sys_getcwd(arg1, arg2),
+        SYS_CHDIR       => sys_chdir(arg1),
+        SYS_LISTDIR     => sys_listdir(arg1, arg2, arg3),
+        SYS_GETKEY      => sys_getkey(),
+        SYS_SCREEN_BLIT => sys_screen_blit(arg1, arg2 as u32, arg3 as u32),
+        SYS_GETTICKS    => sys_getticks(),
+        SYS_EXIT        => process::exit_current(process::exit_status(arg1 as u8)),
+        SYS_KILL        => sys_kill(arg1),
+        SYS_RENAME      => sys_rename(arg1, arg2, arg3),
+        SYS_UNLINK      => sys_unlink(arg1, arg2),
+        _               => ERR, // ENOSYS
     }
 }
 
 // =============================================================================
-// SYS_BRK (Linux syscall 12)
+// Helpers: user memory and the current process
 // =============================================================================
-// Linux brk(addr) sets the break to `addr` and returns the NEW break.
-// If addr is 0 or invalid, it returns the CURRENT break.
+
+/// Borrow user memory. Only checks that the range lies in user space; an
+/// unmapped page faults and kills the process (see interrupts.rs).
+fn user_bytes<'a>(ptr: u64, len: u64) -> Option<&'a [u8]> {
+    if len == 0 { return Some(&[]); }
+    if !vm::is_user_range(ptr, len) { return None; }
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+fn user_bytes_mut<'a>(ptr: u64, len: u64) -> Option<&'a mut [u8]> {
+    if len == 0 { return Some(&mut []); }
+    if !vm::is_user_range(ptr, len) { return None; }
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+}
+
+/// A (pointer, length) string argument.
+fn user_str(ptr: u64, len: u64) -> Option<String> {
+    let bytes = user_bytes(ptr, len)?;
+    core::str::from_utf8(bytes).ok().map(String::from)
+}
+
+/// A NUL-terminated string argument (at most 4 KiB).
+fn user_cstr(ptr: u64) -> Option<String> {
+    let mut bytes = Vec::new();
+    for i in 0..4096u64 {
+        let b = *user_bytes(ptr.checked_add(i)?, 1)?.first()?;
+        if b == 0 {
+            return String::from_utf8(bytes).ok();
+        }
+        bytes.push(b);
+    }
+    None
+}
+
+fn with_current<R>(f: impl FnOnce(&mut process::Process) -> R) -> Option<R> {
+    let me = process::current_pid();
+    without_interrupts(|| PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == me).map(f))
+}
+
+fn get_fd(fd: u64) -> Option<FileDescriptor> {
+    with_current(|p| p.fd_table.get(fd as usize).cloned().flatten()).flatten()
+}
+
+/// Put `fd_obj` in the lowest free slot and return its number.
+fn install_fd(fd_obj: FileDescriptor) -> u64 {
+    with_current(|p| {
+        if let Some(i) = p.fd_table.iter().position(|slot| slot.is_none()) {
+            p.fd_table[i] = Some(fd_obj);
+            i as u64
+        } else {
+            p.fd_table.push(Some(fd_obj));
+            (p.fd_table.len() - 1) as u64
+        }
+    }).unwrap_or(ERR)
+}
+
 // =============================================================================
+// Memory: brk and mmap
+// =============================================================================
+
+/// SYS_BRK: Linux brk(addr) sets the break to `addr` and returns the NEW break.
+/// If addr is 0 or invalid, it returns the CURRENT break.
 fn sys_sbrk(addr: u64) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-
-    let (old_break, cr3) = match table.iter_mut().find(|p| p.pid == current_pid) {
-        Some(p) => (p.heap_end, p.cr3),
-        None    => return u64::MAX,
-    };
-
-    // If addr is 0 or less than the base heap address, return current break
-    // Note: our heap base is 0x10_0000_0000 (set in process::spawn)
-    if addr <= 0x10_0000_0000 {
+    let Some((old_break, cr3)) = with_current(|p| (p.heap_end, p.cr3)) else { return ERR };
+    if addr <= vm::USER_HEAP_BASE || addr > vm::USER_MMAP_BASE {
         return old_break;
     }
-
-    let new_break = addr;
-    let new_break_aligned = (new_break + 0xFFF) & !0xFFF;
-
-    if new_break_aligned == old_break {
-        return old_break;
+    let new_break = (addr + 0xFFF) & !0xFFF;
+    if new_break > old_break && vm::ensure_user_range(cr3, old_break, new_break - old_break).is_err() {
+        return old_break; // out of memory: the break does not move
     }
-
-    // Map new pages if the heap is growing
-    if new_break_aligned > old_break {
-        let pages_needed = (new_break_aligned - old_break) / 4096;
-        drop(table); // release lock before mapping
-
-        for i in 0..pages_needed {
-            let virt = old_break + i * 4096;
-            crate::process::map_user_page_in(cr3, virt);
-        }
-
-        // Update process table
-        let mut table2 = crate::process::PROCESS_TABLE.lock();
-        if let Some(p) = table2.iter_mut().find(|p| p.pid == current_pid) {
-            p.heap_end = new_break_aligned;
-        }
-    } else {
-        // Shrinking heap (we just update the pointer, don't actually unmap for now)
-        if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-            p.heap_end = new_break_aligned;
-        }
-    }
-
-    crate::serial_println!("SYS_BRK: PID {} break {:#x} -> {:#x}", current_pid, old_break, new_break_aligned);
-    new_break_aligned
+    // Shrinking keeps the pages mapped; they are freed when the process exits
+    with_current(|p| p.heap_end = new_break);
+    new_break
 }
 
-// =============================================================================
-// SYS_MMAP (Linux syscall 9)
-// =============================================================================
-// Minimal anonymous mmap implementation.
-// arg1 = addr hint (ignored), arg2 = length, arg3 = flags
-// Returns the virtual address of the new mapping, or u64::MAX on failure.
-// MAP_ANONYMOUS (0x20) means no file backing - just zeroed pages.
-// This is what musl's malloc uses for large allocations.
-// =============================================================================
-fn sys_mmap(addr: u64, length: u64, flags: u64) -> u64 {
+/// SYS_MMAP: minimal anonymous mmap (zeroed pages from the mmap region).
+/// arg1 = addr hint (ignored), arg2 = length, arg3 = flags.
+fn sys_mmap(_addr: u64, length: u64, flags: u64) -> u64 {
     const MAP_ANONYMOUS: u64 = 0x20;
-
     if flags & MAP_ANONYMOUS == 0 {
-        // File-backed mmap not yet supported
         crate::serial_println!("SYS_MMAP: File-backed mmap not supported yet.");
-        return u64::MAX;
+        return ERR;
     }
+    if length == 0 { return ERR; }
+    let len = (length + 0xFFF) & !0xFFF;
 
-    if length == 0 { return u64::MAX; }
-
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-
-    // We allocate anonymous mmaps from the process heap break, just like sbrk.
-    // A more sophisticated allocator would maintain a separate mmap region.
-    let pages = (length + 0xFFF) / 4096;
-
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    let proc = match table.iter_mut().find(|p| p.pid == current_pid) {
-        Some(p) => p,
-        None    => return u64::MAX,
-    };
-
-    let base = proc.heap_end;
-    let new_end = base + pages * 4096;
-    let cr3 = proc.cr3;
-    proc.heap_end = new_end;
-    drop(table);
-
-    for i in 0..pages {
-        crate::process::map_user_page_in(cr3, base + i * 4096);
+    let Some((base, cr3)) = with_current(|p| (p.mmap_end, p.cr3)) else { return ERR };
+    if base + len > vm::USER_END || vm::ensure_user_range(cr3, base, len).is_err() {
+        return ERR;
     }
-
-    crate::serial_println!("SYS_MMAP: PID {} anon map {:#x}..{:#x} ({} pages)", current_pid, base, new_end, pages);
+    with_current(|p| p.mmap_end = base + len);
     base
 }
-/// SYS_PIPE: Create a new pipe and return two file descriptors in the given array pointer.
-/// `fds_ptr` should point to an array of two u32s.
-fn sys_pipe(fds_ptr: *mut u32) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-        let (read_fd, write_fd) = crate::ipc::create_pipe();
-        
-        let mut fd1 = None;
-        let mut fd2 = None;
-        
-        // Find two empty slots
-        for (i, fd) in p.fd_table.iter_mut().enumerate() {
-            if fd.is_none() {
-                if fd1.is_none() {
-                    fd1 = Some(i);
-                    *fd = Some(read_fd.clone());
-                } else if fd2.is_none() {
-                    fd2 = Some(i);
-                    *fd = Some(write_fd.clone());
-                    break;
+
+// =============================================================================
+// File descriptors
+// =============================================================================
+
+/// SYS_READ: Read up to `len` bytes into `buf` from `fd`. Blocks on empty
+/// pipes and on the console until data (or end of file) is available.
+fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
+    let Some(buf) = user_bytes_mut(buf_ptr, len) else { return ERR };
+    let Some(fd_obj) = get_fd(fd) else { return ERR };
+    match fd_obj {
+        FileDescriptor::StandardInput => crate::console::read_stdin(buf) as u64,
+        FileDescriptor::PipeRead(end) => loop {
+            let mut ready = |n: &mut usize| {
+                let mut pipe = end.pipe.lock();
+                if !pipe.buffer.is_empty() {
+                    let count = core::cmp::min(buf.len(), pipe.buffer.len());
+                    for (i, b) in pipe.buffer.drain(..count).enumerate() {
+                        buf[i] = b;
+                    }
+                    *n = count;
+                    true
+                } else {
+                    *n = 0;
+                    pipe.writers == 0 // all write ends closed: end of file
+                }
+            };
+            let mut n = 0;
+            if ready(&mut n) {
+                process::wake_blocked(); // writers may be waiting for space
+                return n as u64;
+            }
+            // Block, then re-check so a write that raced with us is not missed
+            process::block_current();
+            if ready(&mut n) {
+                process::unblock_current();
+                process::wake_blocked();
+                return n as u64;
+            }
+            process::yield_now();
+        },
+        FileDescriptor::File(file) => {
+            let mut f = file.lock();
+            if f.offset >= f.data.len() { return 0; } // EOF
+            let n = core::cmp::min(buf.len(), f.data.len() - f.offset);
+            buf[..n].copy_from_slice(&f.data[f.offset..f.offset + n]);
+            f.offset += n;
+            n as u64
+        }
+        FileDescriptor::ReadOnly(handle) => {
+            let mut h = handle.lock();
+            let n = h.file.read_at(h.offset, buf);
+            h.offset += n as u64;
+            n as u64
+        }
+        _ => ERR, // Can't read from write-only descriptors
+    }
+}
+
+/// SYS_WRITE: write `len` bytes from `buf` to `fd`. Blocks while a pipe is full.
+fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
+    let Some(bytes) = user_bytes(buf_ptr, len) else { return ERR };
+    let Some(fd_obj) = get_fd(fd) else { return ERR };
+    match fd_obj {
+        FileDescriptor::StandardOutput | FileDescriptor::StandardError => {
+            crate::print!("{}", String::from_utf8_lossy(bytes));
+            len
+        }
+        FileDescriptor::PipeWrite(end) => {
+            let mut written = 0;
+            while written < bytes.len() {
+                // Ok(n) = wrote n bytes, Err(true) = no readers left, Err(false) = full
+                let try_write = |written: usize| -> Result<usize, bool> {
+                    let mut pipe = end.pipe.lock();
+                    if pipe.readers == 0 { return Err(true); }
+                    let space = pipe.max_size - pipe.buffer.len();
+                    if space == 0 { return Err(false); }
+                    let n = core::cmp::min(space, bytes.len() - written);
+                    pipe.buffer.extend(&bytes[written..written + n]);
+                    Ok(n)
+                };
+                match try_write(written) {
+                    Ok(n) => {
+                        written += n;
+                        process::wake_blocked(); // readers may be waiting for data
+                    }
+                    Err(true) => return if written > 0 { written as u64 } else { ERR }, // EPIPE
+                    Err(false) => {
+                        process::block_current();
+                        match try_write(written) {
+                            Ok(n) => {
+                                process::unblock_current();
+                                written += n;
+                                process::wake_blocked();
+                            }
+                            Err(true) => {
+                                process::unblock_current();
+                                return if written > 0 { written as u64 } else { ERR };
+                            }
+                            Err(false) => process::yield_now(),
+                        }
+                    }
                 }
             }
+            written as u64
         }
-        
-        // If we didn't find empty slots, push new ones
-        let fd1 = fd1.unwrap_or_else(|| {
-            let i = p.fd_table.len();
-            p.fd_table.push(Some(read_fd));
-            i
-        });
-        
-        let fd2 = fd2.unwrap_or_else(|| {
-            let i = p.fd_table.len();
-            p.fd_table.push(Some(write_fd));
-            i
-        });
-        
-        // Write the FDs to user memory
-        unsafe {
-            let slice = core::slice::from_raw_parts_mut(fds_ptr, 2);
-            slice[0] = fd1 as u32;
-            slice[1] = fd2 as u32;
-        }
-        return 0; // Success
-    }
-    u64::MAX
-}
-
-/// SYS_READ: Read `len` bytes into `buf_ptr` from `fd`
-fn sys_read(fd: u64, buf_ptr: *mut u8, len: u64) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-        if (fd as usize) >= p.fd_table.len() { return u64::MAX; }
-        
-        let fd_obj_clone = p.fd_table[fd as usize].clone();
-        drop(table);
-        
-        if let Some(fd_obj) = fd_obj_clone {
-            let bytes = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len as usize) };
-            match fd_obj {
-                crate::ipc::FileDescriptor::PipeRead(pipe) => {
-                    let mut pipe_guard = pipe.lock();
-                    if pipe_guard.buffer.is_empty() {
-                        // Set state to Blocked so we don't waste CPU cycles.
-                        // We will return u64::MAX (EAGAIN) so user-space knows to retry when it wakes up.
-                        // (We need to re-acquire the table lock for this)
-                        drop(pipe_guard);
-                        let mut table2 = crate::process::PROCESS_TABLE.lock();
-                        if let Some(p2) = table2.iter_mut().find(|p| p.pid == current_pid) {
-                            p2.state = crate::process::ProcessState::Blocked;
-                        }
-                        return u64::MAX;
-                    }
-                    
-                    let mut read_bytes = 0;
-                    for i in 0..(len as usize) {
-                        if let Some(b) = pipe_guard.buffer.pop_front() {
-                            bytes[i] = b;
-                            read_bytes += 1;
-                        } else {
-                            break;
-                        }
-                    }
-
-                    // Wake up any blocked processes (they might be waiting to write)
-                    drop(pipe_guard);
-                    let mut table2 = crate::process::PROCESS_TABLE.lock();
-                    for p2 in table2.iter_mut() {
-                        if p2.state == crate::process::ProcessState::Blocked {
-                            p2.state = crate::process::ProcessState::Ready;
-                        }
-                    }
-
-                    return read_bytes as u64;
-                },
-                crate::ipc::FileDescriptor::File(file) => {
-                    let mut file_guard = file.lock();
-                    let offset = file_guard.offset;
-                    let data = &file_guard.data;
-                    
-                    if offset >= data.len() { return 0; } // EOF
-                    
-                    let to_read = core::cmp::min(len as usize, data.len() - offset);
-                    bytes[..to_read].copy_from_slice(&data[offset..offset + to_read]);
-                    
-                    file_guard.offset += to_read;
-                    return to_read as u64;
-                },
-                _ => return u64::MAX, // Can't read from write-only descriptors
+        FileDescriptor::File(file) => {
+            let mut f = file.lock();
+            let end = f.offset + bytes.len();
+            if end > f.data.len() {
+                f.data.resize(end, 0);
             }
+            let off = f.offset;
+            f.data[off..end].copy_from_slice(bytes);
+            f.offset = end;
+            f.dirty = true;
+            len
         }
+        _ => ERR, // Can't write to read-only descriptors
     }
-    u64::MAX
 }
 
-/// SYS_WRITE: write `len` bytes from `buf_ptr` to fd
-fn sys_write(fd: u64, buf_ptr: *const u8, len: u64) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-        if (fd as usize) >= p.fd_table.len() { return u64::MAX; }
-        
-        // Clone the FD reference to avoid holding the lock while doing IO
-        let fd_obj_clone = p.fd_table[fd as usize].clone();
-        
-        // We can drop the process table lock before printing to screen to avoid deadlocks
-        drop(table);
-        
-        if let Some(fd_obj) = fd_obj_clone {
-            let bytes = unsafe { core::slice::from_raw_parts(buf_ptr, len as usize) };
-            match fd_obj {
-                crate::ipc::FileDescriptor::StandardOutput | crate::ipc::FileDescriptor::StandardError => {
-                    if let Ok(s) = core::str::from_utf8(bytes) {
-                        crate::print!("{}", s);
-                    }
-                    return len;
-                },
-                crate::ipc::FileDescriptor::PipeWrite(pipe) => {
-                    let mut pipe_guard = pipe.lock();
-                    if pipe_guard.buffer.len() >= pipe_guard.max_size {
-                        // Pipe is full, block the writer
-                        drop(pipe_guard);
-                        let mut table2 = crate::process::PROCESS_TABLE.lock();
-                        if let Some(p2) = table2.iter_mut().find(|p| p.pid == current_pid) {
-                            p2.state = crate::process::ProcessState::Blocked;
-                        }
-                        return u64::MAX;
-                    }
+/// SYS_OPEN: (path_ptr, path_len, flags). Read-only opens stream from disk;
+/// writable opens buffer the file and write it back when the last reference
+/// is closed.
+fn sys_open(name_ptr: u64, name_len: u64, flags: u64) -> u64 {
+    let Some(name) = user_str(name_ptr, name_len) else { return ERR };
+    let path = crate::fs::absolute(&name);
 
-                    let mut written = 0;
-                    for &b in bytes {
-                        if pipe_guard.buffer.len() < pipe_guard.max_size {
-                            pipe_guard.buffer.push_back(b);
-                            written += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    
-                    // Wake up any blocked processes (they might be waiting to read)
-                    drop(pipe_guard);
-                    let mut table2 = crate::process::PROCESS_TABLE.lock();
-                    for p2 in table2.iter_mut() {
-                        if p2.state == crate::process::ProcessState::Blocked {
-                            p2.state = crate::process::ProcessState::Ready;
-                        }
-                    }
-                    
-                    return written;
-                },
-                crate::ipc::FileDescriptor::File(file) => {
-                    // For now, file writes are not persistent beyond this process's memory
-                    // unless we call a sync/flush syscall. We'll just update the buffer.
-                    let mut file_guard = file.lock();
-                    let offset = file_guard.offset;
-                    
-                    // If writing past end, extend
-                    if offset + bytes.len() > file_guard.data.len() {
-                        file_guard.data.resize(offset + bytes.len(), 0);
-                    }
-                    
-                    file_guard.data[offset..offset + bytes.len()].copy_from_slice(bytes);
-                    file_guard.offset += bytes.len();
-                    return len;
-                },
-                _ => return u64::MAX, // Can't write to read-only descriptors
-            }
+    let fd_obj = if flags & O_ACCMODE == O_RDONLY && flags & (O_CREAT | O_TRUNC) == 0 {
+        let Some(file) = crate::fs::open_read(&path) else { return ERR };
+        FileDescriptor::ReadOnly(alloc::sync::Arc::new(spin::Mutex::new(
+            crate::ipc::ReadHandle { file, offset: 0 },
+        )))
+    } else {
+        if !crate::fs::can_write(&path) {
+            return ERR; // EACCES
         }
-    }
-    u64::MAX
-}
-
-/// SYS_OPEN: Open a file and return a new FD
-fn sys_open(name_ptr: *const u8, name_len: usize) -> u64 {
-    let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-    if let Ok(name) = core::str::from_utf8(name_bytes) {
-        // Try to read existing file; if missing, create empty state for a new file
-        let data = crate::fs::read_file(name).unwrap_or_else(Vec::new);
-        
-        let file_state = crate::ipc::FileState {
+        let existing = crate::fs::read_file(&path);
+        if existing.is_none() && flags & O_CREAT == 0 {
+            return ERR; // ENOENT
+        }
+        let created_or_truncated = existing.is_none() || flags & O_TRUNC != 0;
+        let data = if flags & O_TRUNC != 0 { Vec::new() } else { existing.unwrap_or_default() };
+        let (creds, _) = crate::fs::current_context();
+        FileDescriptor::File(alloc::sync::Arc::new(spin::Mutex::new(crate::ipc::FileState {
+            offset: if flags & O_APPEND != 0 { data.len() } else { 0 },
             data,
-            offset: 0,
-            name: alloc::string::String::from(name),
-        };
-        let fd_obj = crate::ipc::FileDescriptor::File(alloc::sync::Arc::new(spin::Mutex::new(file_state)));
-        
-        let current_pid = crate::gdt::get_per_cpu().current_pid;
-        let mut table = crate::process::PROCESS_TABLE.lock();
-        if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-            // Find empty slot or push
-            for (i, slot) in p.fd_table.iter_mut().enumerate() {
-                if slot.is_none() {
-                    *slot = Some(fd_obj);
-                    return i as u64;
-                }
-            }
-            let i = p.fd_table.len();
-            p.fd_table.push(Some(fd_obj));
-            return i as u64;
-        }
-    }
-    u64::MAX
+            name: path,
+            creds,
+            dirty: created_or_truncated,
+        })))
+    };
+    install_fd(fd_obj)
 }
 
-/// SYS_CLOSE: Close a file descriptor
+/// SYS_CLOSE: Close a file descriptor. Closing the last reference to a file
+/// opened for writing flushes it to disk.
 fn sys_close(fd: u64) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-        if (fd as usize) < p.fd_table.len() {
-            let fd_obj = p.fd_table[fd as usize].take();
-            drop(table);
-
-            if let Some(crate::ipc::FileDescriptor::File(file)) = fd_obj {
-                // Persistent write on close!
-                let file_guard = file.lock();
-                crate::fs::write_file(&file_guard.name, &file_guard.data);
-            }
-            return 0;
+    let taken = with_current(|p| p.fd_table.get_mut(fd as usize).and_then(|slot| slot.take())).flatten();
+    match taken {
+        Some(fd_obj) => {
+            drop(fd_obj); // outside the table lock: may flush a file or wake pipe peers
+            0
         }
+        None => ERR,
     }
-    u64::MAX
+}
+
+/// SYS_DUP2: make `new_fd` refer to the same open file as `old_fd`.
+fn sys_dup2(old_fd: u64, new_fd: u64) -> u64 {
+    if new_fd > 1024 { return ERR; }
+    let Some(fd_obj) = get_fd(old_fd) else { return ERR };
+    if old_fd == new_fd { return new_fd; }
+    let replaced = with_current(|p| {
+        if p.fd_table.len() <= new_fd as usize {
+            p.fd_table.resize(new_fd as usize + 1, None);
+        }
+        p.fd_table[new_fd as usize].replace(fd_obj)
+    });
+    drop(replaced); // the previous occupant of new_fd is closed outside the lock
+    new_fd
 }
 
 /// SYS_LSEEK: Change current file offset
 /// arg1=fd, arg2=offset, arg3=whence (0=SET, 1=CUR, 2=END)
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
-    let current_pid = crate::gdt::get_per_cpu().current_pid;
-    let mut table = crate::process::PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|p| p.pid == current_pid) {
-        if (fd as usize) >= p.fd_table.len() { return u64::MAX; }
-        if let Some(crate::ipc::FileDescriptor::File(file)) = &p.fd_table[fd as usize] {
-            let mut file_guard = file.lock();
-            let new_offset = match whence {
-                0 => offset as i64,                       // SEEK_SET
-                1 => file_guard.offset as i64 + offset as i64, // SEEK_CUR
-                2 => file_guard.data.len() as i64 + offset as i64, // SEEK_END
-                _ => return u64::MAX,
-            };
-            
-            if new_offset < 0 { return u64::MAX; }
-            file_guard.offset = new_offset as usize;
-            return file_guard.offset as u64;
-        }
-    }
-    u64::MAX
-}
-
-/// SYS_SPAWN: Create a new process from an ELF file, inheriting File Descriptors
-fn sys_spawn(name_ptr: *const u8, name_len: usize) -> u64 {
-    let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-    if let Ok(name) = core::str::from_utf8(name_bytes) {
-        // Read file from FS
-        if let Some(file_data) = crate::fs::read_file(name) {
-            // Spawn the process
-            if let Ok(new_pid) = crate::process::spawn(&file_data, name) {
-                // Now copy the FD table from the current process to the new process
-                let current_pid = crate::gdt::get_per_cpu().current_pid;
-                let mut table = crate::process::PROCESS_TABLE.lock();
-                
-                let mut cloned_fd_table = None;
-                
-                // Get parent FD table
-                if let Some(parent) = table.iter().find(|p| p.pid == current_pid) {
-                    cloned_fd_table = Some(parent.fd_table.clone());
-                }
-                
-                // Assign to child
-                if let Some(fd_table) = cloned_fd_table {
-                    if let Some(child) = table.iter_mut().find(|p| p.pid == new_pid) {
-                        child.fd_table = fd_table;
-                    }
-                }
-                
-                return new_pid as u64;
+    let seek = |cur: u64, size: u64| -> Option<u64> {
+        let base = match whence { 0 => 0, 1 => cur as i64, 2 => size as i64, _ => return None };
+        let new = base.checked_add(offset as i64)?;
+        if new < 0 { None } else { Some(new as u64) }
+    };
+    match get_fd(fd) {
+        Some(FileDescriptor::File(file)) => {
+            let mut f = file.lock();
+            match seek(f.offset as u64, f.data.len() as u64) {
+                Some(new) => { f.offset = new as usize; new }
+                None => ERR,
             }
         }
+        Some(FileDescriptor::ReadOnly(handle)) => {
+            let mut h = handle.lock();
+            let size = h.file.size();
+            match seek(h.offset, size) {
+                Some(new) => { h.offset = new; new }
+                None => ERR,
+            }
+        }
+        _ => ERR,
     }
-    u64::MAX // Error
 }
 
-/// SYS_GETPID: return the current process ID
-fn sys_getpid() -> u64 {
-    crate::gdt::get_per_cpu().current_pid as u64
+/// SYS_PIPE: Create a new pipe and write its two descriptors (read, write)
+/// to the array of two u32s at `fds_ptr`.
+fn sys_pipe(fds_ptr: u64) -> u64 {
+    let Some(out) = user_bytes_mut(fds_ptr, 8) else { return ERR };
+    let (read_end, write_end) = crate::ipc::create_pipe();
+    let r = install_fd(read_end);
+    let w = install_fd(write_end);
+    if r == ERR || w == ERR { return ERR; }
+    out[..4].copy_from_slice(&(r as u32).to_le_bytes());
+    out[4..].copy_from_slice(&(w as u32).to_le_bytes());
+    0
 }
 
-/// SYS_EXIT: terminate the current process
-fn sys_exit(code: u64) -> ! {
-    crate::process::exit(code)
+// =============================================================================
+// Processes
+// =============================================================================
+
+/// SYS_SPAWN: Create a new process from an ELF file, inheriting file descriptors,
+/// credentials and working directory. Returns the child PID.
+fn sys_spawn(name_ptr: u64, name_len: u64) -> u64 {
+    let Some(name) = user_str(name_ptr, name_len) else { return ERR };
+    let Some(elf) = crate::fs::read_file(&name) else { return ERR };
+    let ctx = process::SpawnContext::current();
+    let argv = alloc::vec![name.clone()];
+    match process::spawn(&elf, &name, &argv, ctx) {
+        Ok(pid) => pid as u64,
+        Err(e) => {
+            crate::serial_println!("SYS_SPAWN: {}", e);
+            ERR
+        }
+    }
+}
+
+/// SYS_EXECVE: (path, argv) with NUL-terminated strings; envp is ignored.
+/// Does not return on success: the syscall returns into the new program.
+fn sys_execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> u64 {
+    const MAX_ARGS: u64 = 64;
+    let Some(path) = user_cstr(path_ptr) else { return ERR };
+
+    let mut argv = Vec::new();
+    if argv_ptr != 0 {
+        for i in 0..MAX_ARGS {
+            let Some(raw) = user_bytes(argv_ptr + i * 8, 8) else { return ERR };
+            let p = u64::from_le_bytes(raw.try_into().unwrap());
+            if p == 0 { break; }
+            let Some(arg) = user_cstr(p) else { return ERR };
+            argv.push(arg);
+        }
+    }
+    if argv.is_empty() {
+        argv.push(path.clone());
+    }
+
+    let Some(elf) = crate::fs::read_file(&path) else { return ERR };
+    match process::exec_current(frame, &elf, &path, &argv) {
+        Ok(()) => 0,
+        Err(e) => {
+            crate::serial_println!("SYS_EXECVE: {} ({})", e, path);
+            ERR
+        }
+    }
+}
+
+/// SYS_WAIT4: (pid, *status, options). pid = -1 waits for any child.
+/// Returns the reaped PID, 0 with WNOHANG if none exited yet, or -1 if there is
+/// no such child.
+fn sys_wait4(pid: i64, status_ptr: u64, options: u64) -> u64 {
+    if status_ptr != 0 && user_bytes(status_ptr, 4).is_none() { return ERR; }
+    match process::wait(pid, options & WNOHANG != 0) {
+        process::WaitResult::Reaped(child, status) => {
+            if let Some(out) = user_bytes_mut(status_ptr, 4).filter(|_| status_ptr != 0) {
+                out.copy_from_slice(&(status as i32).to_le_bytes());
+            }
+            child as u64
+        }
+        process::WaitResult::StillRunning => 0,
+        process::WaitResult::NoChildren => ERR, // ECHILD
+    }
 }
 
 /// SYS_KILL: Terminate a process by PID
 fn sys_kill(pid: u64) -> u64 {
-    match crate::process::kill(pid as usize) {
+    let (creds, _) = crate::fs::current_context();
+    match process::kill(pid as usize, creds) {
         Ok(_) => 0,
-        Err(_) => u64::MAX, // ESRCH (Process not found)
+        Err(_) => ERR,
     }
 }
 
+/// SYS_SETUID / SYS_SETGID: only root may change identity.
+fn sys_setid(id: u64, is_uid: bool) -> u64 {
+    if id > u16::MAX as u64 { return ERR; }
+    with_current(|p| {
+        if p.uid != 0 { return ERR; }
+        if is_uid { p.uid = id as u16 } else { p.gid = id as u16 }
+        0
+    }).unwrap_or(ERR)
+}
+
+/// SYS_GETCWD: copy the working directory (NUL-terminated) into buf; returns its length.
+fn sys_getcwd(buf_ptr: u64, size: u64) -> u64 {
+    let Some(cwd) = with_current(|p| p.cwd.clone()) else { return ERR };
+    let Some(buf) = user_bytes_mut(buf_ptr, size) else { return ERR };
+    if buf.len() < cwd.len() + 1 { return ERR; }
+    buf[..cwd.len()].copy_from_slice(cwd.as_bytes());
+    buf[cwd.len()] = 0;
+    cwd.len() as u64
+}
+
+/// SYS_CHDIR: change the working directory (NUL-terminated path).
+fn sys_chdir(path_ptr: u64) -> u64 {
+    let Some(path) = user_cstr(path_ptr) else { return ERR };
+    let abs = crate::fs::absolute(&path);
+    if !crate::fs::is_dir(&abs) { return ERR; }
+    with_current(|p| p.cwd = abs).map_or(ERR, |_| 0)
+}
+
+/// SYS_LISTDIR: write the entries of a directory (NUL-terminated path; empty or
+/// NULL = cwd) into buf, one name per line. Returns the number of bytes written
+/// (the listing is truncated if buf is too small).
+fn sys_listdir(path_ptr: u64, buf_ptr: u64, len: u64) -> u64 {
+    let path = if path_ptr == 0 { String::new() } else {
+        match user_cstr(path_ptr) { Some(p) => p, None => return ERR }
+    };
+    let path = if path.is_empty() { String::from(".") } else { path };
+    let abs = crate::fs::absolute(&path);
+    if !crate::fs::is_dir(&abs) { return ERR; }
+
+    let Some(buf) = user_bytes_mut(buf_ptr, len) else { return ERR };
+    let mut n = 0;
+    for name in crate::fs::list_dir(&abs) {
+        if n + name.len() + 1 > buf.len() { break; }
+        buf[n..n + name.len()].copy_from_slice(name.as_bytes());
+        buf[n + name.len()] = b'\n';
+        n += name.len() + 1;
+    }
+    n as u64
+}
+
+// =============================================================================
+// Devices
+// =============================================================================
+
 /// SYS_SCREEN_BLIT: Copy a 32-bit pixel buffer to the center of the screen.
 /// arg1=buf_ptr, arg2=width, arg3=height
-fn sys_screen_blit(buf_ptr: *const u32, w: u32, h: u32) -> u64 {
-    if !crate::graphics::is_active() { return u64::MAX; }
-    
+fn sys_screen_blit(buf_ptr: u64, w: u32, h: u32) -> u64 {
+    if !crate::graphics::is_active() { return ERR; }
+    let Some(bytes) = user_bytes(buf_ptr, w as u64 * h as u64 * 4) else { return ERR };
+    if buf_ptr % 4 != 0 { return ERR; }
+    let buffer = unsafe { core::slice::from_raw_parts(bytes.as_ptr() as *const u32, (w * h) as usize) };
+
     let screen_w = crate::graphics::width();
     let screen_h = crate::graphics::height();
-    
-    // Safety check: ensure we don't read past the buffer
-    let buffer = unsafe { core::slice::from_raw_parts(buf_ptr, (w * h) as usize) };
-    
+
     // Center the image
     let start_x = (screen_w.saturating_sub(w)) / 2;
     let start_y = (screen_h.saturating_sub(h)) / 2;
-    
+
     for y in 0..h {
         if start_y + y >= screen_h { break; }
         for x in 0..w {
@@ -567,7 +655,7 @@ fn sys_screen_blit(buf_ptr: *const u32, w: u32, h: u32) -> u64 {
             crate::graphics::put_pixel(start_x + x, start_y + y, color);
         }
     }
-    
+
     0
 }
 
@@ -581,35 +669,20 @@ fn sys_getkey() -> u64 {
     crate::task::keyboard::pop_scancode().unwrap_or(0) as u64
 }
 
-/// SYS_UNLINK: Delete a file from the root directory.
-fn sys_unlink(name_ptr: *const u8, name_len: usize) -> u64 {
-    let name_bytes = unsafe { core::slice::from_raw_parts(name_ptr, name_len) };
-    if let Ok(name) = core::str::from_utf8(name_bytes) {
-        if crate::fs::delete_file(name) {
-            return 0;
-        }
+// =============================================================================
+// Filesystem
+// =============================================================================
+
+/// SYS_UNLINK: (path_ptr, path_len)
+fn sys_unlink(name_ptr: u64, name_len: u64) -> u64 {
+    match user_str(name_ptr, name_len) {
+        Some(name) if crate::fs::delete_file(&name) => 0,
+        _ => ERR,
     }
-    u64::MAX
 }
 
-/// SYS_RENAME: Rename a file (simplified).
-fn sys_rename(old_ptr: *const u8, old_len: usize, new_ptr: *const u8, new_len: usize) -> u64 {
-    let old_bytes = unsafe { core::slice::from_raw_parts(old_ptr, old_len) };
-    if let Ok(old_name) = core::str::from_utf8(old_bytes) {
-        // Find new name (assume it's null-terminated for simplicity)
-        let mut n_len = 0;
-        unsafe {
-            while *new_ptr.add(n_len) != 0 && n_len < 256 {
-                n_len += 1;
-            }
-        }
-        let new_bytes = unsafe { core::slice::from_raw_parts(new_ptr, n_len) };
-        if let Ok(new_name) = core::str::from_utf8(new_bytes) {
-            if crate::fs::rename_file(old_name, new_name) {
-                return 0;
-            }
-        }
-    }
-    u64::MAX
+/// SYS_RENAME: (old_ptr, old_len, new_ptr) - the new name is NUL-terminated.
+fn sys_rename(old_ptr: u64, old_len: u64, new_ptr: u64) -> u64 {
+    let (Some(old_name), Some(new_name)) = (user_str(old_ptr, old_len), user_cstr(new_ptr)) else { return ERR };
+    if crate::fs::rename_file(&old_name, &new_name) { 0 } else { ERR }
 }
-

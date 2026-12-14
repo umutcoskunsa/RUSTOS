@@ -783,13 +783,15 @@ impl Ext2Fs {
     }
 
     fn get_extent_block_id(&self, inode: &Inode, logical_block: u32) -> Option<u32> {
-        let mut header = unsafe { core::ptr::read_unaligned(inode.i_block.as_ptr() as *const Ext4ExtentHeader) };
+        // Copy i_block to a local: Inode is packed, so referencing the field directly is unaligned
+        let root_block = inode.i_block;
+        let mut header = unsafe { core::ptr::read_unaligned(root_block.as_ptr() as *const Ext4ExtentHeader) };
         if header.eh_magic != 0xF30A {
             return None;
         }
 
         let mut current_data = alloc::vec::Vec::new();
-        let mut current_ptr = inode.i_block.as_ptr() as *const u8;
+        let mut current_ptr = root_block.as_ptr() as *const u8;
         
         loop {
             if header.eh_depth == 0 {
@@ -1001,7 +1003,63 @@ impl Ext2Fs {
     }
 }
 
+/// An ext2 file opened for streaming reads: blocks are fetched on demand.
+struct Ext2File {
+    fs: alloc::sync::Arc<Ext2Fs>,
+    inode: Inode,
+    block_size: u32,
+}
+
+impl crate::fs::OpenFile for Ext2File {
+    fn size(&self) -> u64 { self.inode.i_size as u64 }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        let size = self.size();
+        if offset >= size { return 0; }
+        let want = core::cmp::min(buf.len() as u64, size - offset) as usize;
+        let bs = self.block_size as u64;
+        let mut done = 0;
+        while done < want {
+            let pos = offset + done as u64;
+            let within = (pos % bs) as usize;
+            let n = core::cmp::min(want - done, bs as usize - within);
+            match self.fs.get_block_id(&self.inode, (pos / bs) as u32) {
+                Some(0) => buf[done..done + n].fill(0), // sparse block
+                Some(block_id) => match self.fs.read_block(block_id) {
+                    Some(data) => buf[done..done + n].copy_from_slice(&data[within..within + n]),
+                    None => break,
+                },
+                None => break,
+            }
+            done += n;
+        }
+        done
+    }
+}
+
 impl FileSystem for Ext2Fs {
+    fn open_read(self: alloc::sync::Arc<Self>, path: &str, uid: u16, gid: u16) -> Option<alloc::boxed::Box<dyn crate::fs::OpenFile>> {
+        let inode = self.read_inode(self.resolve_path(path)?)?;
+        if inode.i_mode & 0xF000 != 0x8000 { return None; } // regular files only
+        if !self.check_access(&inode, 4, uid, gid) { return None; }
+        let block_size = self.inner.lock().block_size;
+        Some(alloc::boxed::Box::new(Ext2File { fs: self, inode, block_size }))
+    }
+
+    fn can_write(&self, path: &str, uid: u16, gid: u16) -> bool {
+        // Existing files need write permission; new files are created like write_file does
+        match self.resolve_path(path).and_then(|id| self.read_inode(id)) {
+            Some(inode) => self.check_access(&inode, 2, uid, gid),
+            None => true,
+        }
+    }
+
+    fn is_dir(&self, path: &str, _uid: u16, _gid: u16) -> bool {
+        self.resolve_path(path)
+            .and_then(|id| self.read_inode(id))
+            .map_or(false, |inode| inode.i_mode & 0xF000 == 0x4000)
+    }
+
     fn create_dir(&self, path: &str, uid: u16, gid: u16) -> bool {
         // TODO: Check parent directory write permission
         if self.resolve_path(path).is_some() { return false; } // Already exists

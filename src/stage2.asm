@@ -122,26 +122,33 @@ start:
     call disk_read
 
     ; -------------------------------------------------------------------------
-    ; Step 4: Load kernel clusters into KERNEL_LOAD_SEG:0x0000
+    ; Step 4: Load kernel clusters straight to KERNEL_DEST (1MB+)
+    ;   Each sector is read into a bounce buffer below 1MB (BIOS can only DMA
+    ;   there) and then copied up using unreal mode, so the kernel size is only
+    ;   limited by the floppy, not by conventional memory.
     ; -------------------------------------------------------------------------
-    mov ax, KERNEL_LOAD_SEG
-    mov es, ax
-    xor bx, bx                     ; es:bx = 0x1000:0x0000
-
 .load_loop:
     ; Convert cluster to LBA: LBA = cluster - 2 + 33
+    mov ax, KERNEL_LOAD_SEG
+    mov es, ax
+    xor bx, bx                      ; es:bx = bounce buffer (abs 0x10000)
     mov ax, [kernel_cluster]
     add ax, 31                      ; data_start(33) - 2 = 31
 
     mov cl, 1
     call disk_read
-    
-    add bx, 512
-    jnz .no_es_wrap
-    mov ax, es
-    add ax, 0x1000
-    mov es, ax
-.no_es_wrap:
+
+    ; Copy the sector from the bounce buffer to [kernel_dest_ptr].
+    ; Re-enter unreal mode every time: BIOS calls may reload segment limits.
+    call enter_unreal
+    xor ax, ax
+    mov es, ax                      ; ES = DS = 0 with a cached 4GB limit
+    mov esi, KERNEL_LOAD_SEG << 4
+    mov edi, [kernel_dest_ptr]
+    mov ecx, 128                    ; 512 bytes / 4
+    cld
+    a32 rep movsd
+    mov [kernel_dest_ptr], edi
 
     ; Follow FAT12 chain to get next cluster
     mov ax, [kernel_cluster]
@@ -243,6 +250,33 @@ puts:
     pop si
     ret
 
+; enter_unreal: Load DS/ES with 4GB-limit descriptors, then drop back to real
+; mode. The hidden segment limits stay cached, so 32-bit addressing with
+; DS/ES base 0 can reach memory above 1MB while BIOS calls keep working.
+enter_unreal:
+    cli
+    push ds
+    push es
+    push eax
+    push bx
+    lgdt [gdt32_desc]
+    mov eax, cr0
+    or al, 1
+    mov cr0, eax
+    jmp short .pm                   ; flush prefetch queue
+.pm:
+    mov bx, 0x10                    ; Data32: base 0, limit 4GB
+    mov ds, bx
+    mov es, bx
+    and al, 0xFE
+    mov cr0, eax
+    pop bx
+    pop eax
+    pop es                          ; real-mode reloads keep the 4GB limit
+    pop ds
+    sti
+    ret
+
 ; disk_read: Read sectors from floppy
 ;   AX = LBA, CL = count, ES:BX = dest buffer
 disk_read:
@@ -297,6 +331,7 @@ disk_read:
 ; =============================================================================
 boot_drive:       db 0
 kernel_cluster:   dw 0
+kernel_dest_ptr:  dd KERNEL_DEST          ; next byte of the kernel image to fill
 file_kernel_bin:  db "KERNEL  BIN"        ; FAT12 8.3 format (8+3, space padded)
 
 msg_stage2:       db "Stage 2 loaded.", 0x0D, 0x0A, 0
@@ -323,17 +358,10 @@ enter_pm:
     mov ss, ax
     mov esp, 0x90000
 
-    ; -------------------------------------------------------------------------
-    ; Copy kernel from 0x10000 to 0x100000 (1MB)
-    ; -------------------------------------------------------------------------
-    cld
-    mov esi, 0x10000
-    mov edi, KERNEL_DEST
-    mov ecx, 65536              ; 256KB / 4 = 65536 dwords
-    rep movsd
+    ; (The kernel was already loaded directly to KERNEL_DEST in unreal mode.)
 
     ; -------------------------------------------------------------------------
-    ; Setup paging for 64-bit (identity map first 2MB)
+    ; Setup paging for 64-bit (identity map the first 1GB)
     ; Page tables at PAGE_TABLE_BASE (0x70000)
     ;   PML4 at 0x70000, PDP at 0x71000, PD at 0x72000
     ; -------------------------------------------------------------------------
@@ -350,11 +378,12 @@ enter_pm:
     ; PDP[0] -> PD
     mov dword [PAGE_TABLE_BASE + 0x1000], (PAGE_TABLE_BASE + 0x2000) | 3
 
-    ; Map 64 2MB huge pages (128MB identity map)
+    ; Map 512 2MB huge pages (1GB identity map, one full PD). The kernel relies
+    ; on this to reach any physical frame it allocates (see memory.rs).
     mov edi, PAGE_TABLE_BASE + 0x2000
     xor eax, eax
     or eax, 0x83                        ; Present + Writable + HugePage (0x80)
-    mov ecx, 64
+    mov ecx, 512
 .map_loop:
     mov dword [edi], eax
     mov dword [edi + 4], 0              ; Clear high dword

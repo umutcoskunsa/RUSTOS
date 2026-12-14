@@ -1,12 +1,19 @@
-.global timer_interrupt_handler_asm
+# Context switch entry stubs.
+#
+# timer_interrupt_handler_asm (vector 32) calls process_schedule, which also
+# counts the tick and sends the APIC EOI. yield_handler_asm (vector 0x81, used by
+# kernel code via `int 0x81`) calls process_yield, which only reschedules.
+#
+# Both build an InterruptFrame (see process/mod.rs) on the current stack, pass
+# its address to Rust, and resume whichever frame's address Rust returns.
 
-timer_interrupt_handler_asm:
+.macro SAVE_CONTEXT
     # 1. Hardware has already pushed: SS, RSP, RFLAGS, CS, RIP
     # We push a "dummy" 0 error code to make the frame look like an exception frame (6 values)
     push 0
     # Push a sentinel to verify alignment and offset in Rust (32-bit immediate)
     push 0x12345678
-    
+
     # 2. Push all general purpose registers
     push rax
     push rbx
@@ -23,33 +30,9 @@ timer_interrupt_handler_asm:
     push r13
     push r14
     push r15
+.endm
 
-    # 3. SWAPGS Dance: If we came from Ring 3, we must swap GS
-    # Frame is now 6 values (48 bytes) + 15 GPRs (120 bytes) = 168 bytes.
-    # CS is at [rsp + 15*8 + 8] (RIP is at 15*8 + 0)
-    # Offset: 120 + 8 = 128 bytes.
-    # [rsp + 128] = RIP, [rsp + 136] = CS
-    test qword ptr [rsp + 136], 3
-    jz .skip_swap_entry
-    swapgs
-.skip_swap_entry:
-
-    # 4. Call the Rust scheduler function
-    # Pass current RSP as the first argument (RDI)
-    mov rdi, rsp
-    call process_schedule
-    
-    # 5. RAX contains the new RSP returned by schedule_timer! Update our stack pointer.
-    mov rsp, rax
-    
-    # 6. SWAPGS Dance (Exit): Are we returning to Ring 3?
-    # New stack's CS is also at [rsp + 136]
-    test qword ptr [rsp + 136], 3
-    jz .skip_swap_exit
-    swapgs
-.skip_swap_exit:
-
-    # 7. Pop all general purpose registers
+.macro RESTORE_CONTEXT
     pop r15
     pop r14
     pop r13
@@ -66,9 +49,45 @@ timer_interrupt_handler_asm:
     pop rbx
     pop rax
 
-    # 8. Clean up sentinel, dummy error code and return
+    # Clean up sentinel, dummy error code and return
     add rsp, 16
-    
-    .global context_switch_iretq
-context_switch_iretq:
     iretq
+.endm
+
+# Frame is 6 values (48 bytes) + 15 GPRs (120 bytes) = 168 bytes.
+# [rsp + 136] = RIP, [rsp + 144] = CS (after r15..rax, sentinel, error code):
+# if CS.RPL is 3 we came from Ring 3 and
+# must swap GS on entry and before returning there.
+
+.global timer_interrupt_handler_asm
+timer_interrupt_handler_asm:
+    SAVE_CONTEXT
+    test qword ptr [rsp + 144], 3
+    jz .Ltimer_skip_swap_entry
+    swapgs
+.Ltimer_skip_swap_entry:
+    mov rdi, rsp
+    call process_schedule
+    # RAX holds the RSP of the frame to resume
+    mov rsp, rax
+    test qword ptr [rsp + 144], 3
+    jz .Ltimer_skip_swap_exit
+    swapgs
+.Ltimer_skip_swap_exit:
+    RESTORE_CONTEXT
+
+.global yield_handler_asm
+yield_handler_asm:
+    SAVE_CONTEXT
+    test qword ptr [rsp + 144], 3
+    jz .Lyield_skip_swap_entry
+    swapgs
+.Lyield_skip_swap_entry:
+    mov rdi, rsp
+    call process_yield
+    mov rsp, rax
+    test qword ptr [rsp + 144], 3
+    jz .Lyield_skip_swap_exit
+    swapgs
+.Lyield_skip_swap_exit:
+    RESTORE_CONTEXT

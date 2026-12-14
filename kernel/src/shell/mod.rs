@@ -10,7 +10,14 @@ pub fn run() -> ! {
     crate::println!("  +-----------------------------------------+");
     crate::println!("");
 
-    cmd_ls(""); // Show files on startup
+    // Boot into the user-space init (which starts the Ring 3 shell). When it
+    // exits, this kernel console takes over.
+    if crate::fs::read_file("init.elf").is_some() {
+        run_foreground("init.elf", &["init.elf"]);
+        crate::println!("init exited; this is the kernel console. Type 'sh' for the user shell.");
+    } else {
+        cmd_ls(""); // Show files on startup
+    }
     crate::println!("");
 
     let mut input = String::new();
@@ -28,7 +35,7 @@ pub fn run() -> ! {
 fn read_line(buf: &mut String) {
     loop {
         // Poll the keyboard scancode queue via our existing async infrastructure
-        if let Some(c) = poll_char() {
+        if let Some(c) = crate::console::poll_char() {
             match c {
                 '\n' | '\r' => {
                     crate::println!("");
@@ -47,55 +54,11 @@ fn read_line(buf: &mut String) {
                 }
             }
         }
+        // Collect background processes started from this console that have exited
+        crate::process::reap_kernel_children();
         // Yield the CPU briefly to avoid starving other kernel work
         x86_64::instructions::interrupts::enable_and_hlt();
     }
-}
-
-/// Try to pop one decoded character from the keyboard scancode queue or the serial port.
-fn poll_char() -> Option<char> {
-    use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
-    use spin::Mutex;
-    use lazy_static::lazy_static;
-
-    // --- 1. Check Serial Port (so user can type in the terminal directly) ---
-    {
-        // To read from COM1: port 0x3F8 offsets. Line Status Register is +5.
-        let status = unsafe { x86_64::instructions::port::PortReadOnly::<u8>::new(0x3F8 + 5).read() };
-        if (status & 1) != 0 {
-            // Data Ready! Read it from 0x3F8.
-            let data = unsafe { x86_64::instructions::port::PortReadOnly::<u8>::new(0x3F8).read() };
-            return match data {
-                0x7F | 0x08 => Some('\x08'), // Backspace / Delete
-                0x0D => Some('\n'),          // Carriage Return (Map to \n)
-                0x0A => None,                // Ignore Line Feed (avoid double \n)
-                c    => Some(c as char),     // Standard ASCII
-            };
-        }
-    }
-
-    // --- 2. Check PS/2 Keyboard Scancode Queue ---
-    lazy_static! {
-        static ref KB: Mutex<Keyboard<layouts::Us104Key, ScancodeSet1>> = Mutex::new(
-            Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore)
-        );
-    }
-
-    let queue = crate::task::keyboard::SCANCODE_QUEUE.try_get().ok()?;
-    let scancode = queue.pop()?;
-    let mut kb = KB.lock();
-    if let Ok(Some(event)) = kb.add_byte(scancode) {
-        if let Some(key) = kb.process_keyevent(event) {
-            match key {
-                DecodedKey::Unicode(c) => return Some(c),
-                // Map Delete and Backspace raw keys to \x08
-                DecodedKey::RawKey(pc_keyboard::KeyCode::Backspace) => return Some('\x08'),
-                DecodedKey::RawKey(pc_keyboard::KeyCode::Delete)    => return Some('\x08'),
-                DecodedKey::RawKey(_) => {}
-            }
-        }
-    }
-    None
 }
 
 /// Dispatch a shell command.
@@ -127,11 +90,32 @@ fn handle_command(cmd: &str) {
         }
         "run" => {
             if parts.len() < 2 {
-                crate::println!("Usage: run <filename>");
+                crate::println!("Usage: run <filename> [args...]");
             } else {
-                cmd_run(parts[1].trim());
+                cmd_run(parts[1].trim(), &parts[1..]);
             }
         }
+        "sh" => {
+            run_foreground("sh.elf", &["sh"]);
+        }
+        "free" => cmd_free(),
+        "stress" => {
+            let count = parts.get(2).and_then(|n| n.parse::<usize>().ok());
+            match (parts.get(1), count) {
+                (Some(prog), Some(n)) => cmd_stress(prog, n),
+                _ => crate::println!("Usage: stress <program> <count>"),
+            }
+        }
+        "cd" => {
+            let target = parts.get(1).copied().unwrap_or("/");
+            let abs = crate::fs::absolute(target);
+            if crate::fs::is_dir(&abs) {
+                crate::fs::KERNEL_CONTEXT.lock().cwd = abs;
+            } else {
+                crate::println!("cd: no such directory: {}", target);
+            }
+        }
+        "pwd" => crate::println!("{}", crate::fs::KERNEL_CONTEXT.lock().cwd),
         "ps" => cmd_ps(),
         "kill" => {
             if parts.len() < 2 {
@@ -261,14 +245,13 @@ fn handle_command(cmd: &str) {
                 crate::println!("Usage: su <uid>");
             } else {
                 let uid = parts[1].trim().parse::<u16>().unwrap_or(0);
-                *crate::fs::CURRENT_UID.lock() = uid;
+                crate::fs::KERNEL_CONTEXT.lock().creds.uid = uid;
                 crate::println!("Switched to UID {}.", uid);
             }
         }
         "whoami" => {
-            let uid = *crate::fs::CURRENT_UID.lock();
-            let gid = *crate::fs::CURRENT_GID.lock();
-            crate::println!("UID: {}, GID: {}", uid, gid);
+            let creds = crate::fs::KERNEL_CONTEXT.lock().creds;
+            crate::println!("UID: {}, GID: {}", creds.uid, creds.gid);
         }
         "frag" => {
             let path = if parts.len() > 1 { parts[1].trim() } else { "/data" };
@@ -287,9 +270,13 @@ fn cmd_help() {
     crate::println!("  ls              - List files on the FAT32 disk");
     crate::println!("  cat <file>      - Print contents of a file");
     crate::println!("  cap <file>      - Open file in the cap text editor");
-    crate::println!("  run <file>      - Execute an ELF binary in background");
-    crate::println!("  ps              - List all background processes");
-    crate::println!("  kill <pid>      - Terminate a background process");
+    crate::println!("  run <file> [a]  - Execute an ELF binary in background");
+    crate::println!("  sh              - Start the user-space shell (Ring 3)");
+    crate::println!("  ps              - List all processes");
+    crate::println!("  kill <pid>      - Terminate a process");
+    crate::println!("  free            - Show physical memory usage");
+    crate::println!("  stress <f> <n>  - Run a program n times, check for leaks");
+    crate::println!("  cd <dir> / pwd  - Change / print the console directory");
     crate::println!("  uname           - Print OS information");
     crate::println!("  clear           - Clear the screen");
     crate::println!("  chmod <mode> <p>- Change file permissions (octal)");
@@ -341,7 +328,7 @@ fn cmd_cat(filename: &str) {
     }
 }
 
-fn cmd_run(filename: &str) {
+fn cmd_run(filename: &str, args: &[&str]) {
     if !crate::disk::detect(0) {
         crate::println!("Error: No ATA disk detected.");
         return;
@@ -355,53 +342,92 @@ fn cmd_run(filename: &str) {
         return;
     }
 
-    match crate::fs::read_file(filename) {
-        Some(data) => {
-            crate::println!("Loading '{}' ({} bytes)...", filename, data.len());
+    match spawn_program(filename, args) {
+        Ok(pid) => crate::println!("Process {} ({}) scheduled for Execution!", pid, filename),
+        Err(e) => crate::println!("Error: {}", e),
+    }
+}
 
-            if crate::elf::is_elf(&data) {
-                // --- ELF binary: use the process spawner ---
-                match crate::process::spawn(&data, filename) {
-                    Ok(pid) => {
-                        crate::println!("Process {} ({}) scheduled for Execution!", pid, filename);
-                    }
-                    Err(e) => crate::println!("Failed to spawn ELF: {}", e),
-                }
-            } else {
-                crate::println!("Error: Legacy flat binaries are no longer supported. Please compile as ELF!");
+/// Load an ELF from disk and start it as a child of the kernel console.
+fn spawn_program(filename: &str, args: &[&str]) -> Result<usize, String> {
+    let data = crate::fs::read_file(filename)
+        .ok_or_else(|| alloc::format!("file '{}' not found.", filename))?;
+    if !crate::elf::is_elf(&data) {
+        return Err(String::from("Legacy flat binaries are no longer supported. Please compile as ELF!"));
+    }
+    let argv: Vec<String> = args.iter().map(|a| String::from(*a)).collect();
+    crate::process::spawn(&data, filename, &argv, crate::process::SpawnContext::current())
+        .map_err(|e| alloc::format!("Failed to spawn ELF: {}", e))
+}
+
+/// Run a program and wait for it, without reading console input meanwhile
+/// (the program owns the console until it exits).
+fn run_foreground(filename: &str, args: &[&str]) {
+    match spawn_program(filename, args) {
+        Ok(pid) => {
+            let status = crate::process::wait_kernel_child(pid);
+            if status != 0 {
+                crate::println!("[{} exited with status {:#x}]", filename, status);
             }
         }
-        None => crate::println!("Error: file '{}' not found.", filename),
+        Err(e) => crate::println!("Error: {}", e),
     }
 }
 
 fn cmd_ps() {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let table = crate::process::PROCESS_TABLE.lock();
-        crate::println!("PID  | NAME           | STATE      | CR3");
-        crate::println!("-----|----------------|------------|-----------");
+        crate::println!("PID  | PPID | UID  | NAME           | STATE      | CR3");
+        crate::println!("-----|------|------|----------------|------------|-----------");
         for p in table.iter() {
             let state_str = match p.state {
                 crate::process::ProcessState::Ready      => "Ready",
                 crate::process::ProcessState::Running    => "Running",
                 crate::process::ProcessState::Blocked    => "Blocked",
-                crate::process::ProcessState::Zombie(_)  => "Zombie", 
+                crate::process::ProcessState::Zombie(_)  => "Zombie",
             };
-            crate::println!("{:<4} | {:<14} | {:<10} | {:#x}", 
-                p.pid, p.name, state_str, p.cr3);
+            crate::println!("{:<4} | {:<4} | {:<4} | {:<14} | {:<10} | {:#x}",
+                p.pid, p.ppid, p.uid, p.name, state_str, p.cr3);
         }
     });
 }
 
 fn cmd_kill(pid_str: &str) {
     if let Ok(pid) = pid_str.parse::<usize>() {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            match crate::process::kill(pid) {
-                Ok(_) => crate::println!("Process {} killed.", pid),
-                Err(e) => crate::println!("Error: {}", e),
-            }
-        });
+        let creds = crate::fs::KERNEL_CONTEXT.lock().creds;
+        match crate::process::kill(pid, creds) {
+            Ok(_) => crate::println!("Process {} killed.", pid),
+            Err(e) => crate::println!("Error: {}", e),
+        }
     } else {
         crate::println!("Invalid PID: {}", pid_str);
     }
+}
+
+fn cmd_free() {
+    let (used, total) = crate::memory::frame_stats();
+    crate::println!("Frames: {} used / {} total ({} KiB free)", used, total, (total - used) * 4);
+}
+
+/// Run `prog` `n` times in a row and compare physical frame usage before and
+/// after: every frame a process used must come back when it is reaped.
+fn cmd_stress(prog: &str, n: usize) {
+    crate::process::reap_kernel_children();
+    let (before, _) = crate::memory::frame_stats();
+    let mut runs = 0;
+    for _ in 0..n {
+        match spawn_program(prog, &[prog]) {
+            Ok(pid) => {
+                crate::process::wait_kernel_child(pid);
+                runs += 1;
+            }
+            Err(e) => {
+                crate::println!("Error: {}", e);
+                break;
+            }
+        }
+    }
+    let (after, _) = crate::memory::frame_stats();
+    crate::println!("STRESS: {} runs, frames before={} after={} ({})",
+        runs, before, after, if before == after { "no leak" } else { "LEAK" });
 }

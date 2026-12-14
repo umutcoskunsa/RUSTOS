@@ -164,8 +164,8 @@ impl Fat32 {
         names
     }
 
-    /// Find and read a file by its uppercase 8.3 name from the root directory.
-    fn read_file(&self, filename: &str) -> Option<Vec<u8>> {
+    /// Find a file by its 8.3 name in the root directory: (first cluster, size).
+    fn find_file(&self, filename: &str) -> Option<(u32, u32)> {
         let data = self.read_chain(self.root_cluster);
         let entry_size = core::mem::size_of::<DirEntry>();
 
@@ -181,14 +181,39 @@ impl Fat32 {
             let name = Self::parse_83_name(entry);
             if name.eq_ignore_ascii_case(filename) {
                 let cluster = ((entry.clus_hi as u32) << 16) | (entry.clus_lo as u32);
-                let size    = entry.file_size as usize;
-                let mut file_data = self.read_chain(cluster);
-                file_data.truncate(size);
-                return Some(file_data);
+                return Some((cluster, entry.file_size));
             }
             i += entry_size;
         }
         None
+    }
+
+    /// Find and read a file by its uppercase 8.3 name from the root directory.
+    fn read_file(&self, filename: &str) -> Option<Vec<u8>> {
+        let (cluster, size) = self.find_file(filename)?;
+        let mut file_data = self.read_chain(cluster);
+        file_data.truncate(size as usize);
+        Some(file_data)
+    }
+
+    /// List the clusters of a chain, reading each FAT sector only once.
+    fn chain_clusters(&self, start_cluster: u32) -> Vec<u32> {
+        let mut clusters = Vec::new();
+        let mut cached_sector = u32::MAX;
+        let mut buf = [0u8; 512];
+        let mut cluster = start_cluster;
+        while cluster >= 2 && cluster < 0x0FFF_FFF8 {
+            clusters.push(cluster);
+            let fat_offset = cluster * 4;
+            let fat_sector = self.fat_start_sec + fat_offset / self.bytes_per_sec;
+            if fat_sector != cached_sector {
+                if crate::disk::read_sectors(0, fat_sector, 1, &mut buf).is_err() { break; }
+                cached_sector = fat_sector;
+            }
+            let off = (fat_offset % self.bytes_per_sec) as usize;
+            cluster = u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) & 0x0FFF_FFFF;
+        }
+        clusters
     }
 
     // ---- WRITE SUPPORT ----
@@ -492,9 +517,67 @@ impl Fat32Fs {
     }
 }
 
+/// A FAT32 file opened for streaming reads; the cluster chain is resolved once at open.
+struct Fat32File {
+    fs: Fat32,
+    clusters: Vec<u32>,
+    size: u64,
+}
+
+impl super::OpenFile for Fat32File {
+    fn size(&self) -> u64 { self.size }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> usize {
+        if offset >= self.size { return 0; }
+        let cluster_bytes = (self.fs.sec_per_clus * self.fs.bytes_per_sec) as u64;
+        let want = core::cmp::min(buf.len() as u64, self.size - offset) as usize;
+        let mut done = 0;
+        let mut tmp = alloc::vec![0u8; cluster_bytes as usize];
+
+        while done < want {
+            let pos = offset + done as u64;
+            let idx = (pos / cluster_bytes) as usize;
+            let within = (pos % cluster_bytes) as usize;
+            let Some(&cluster) = self.clusters.get(idx) else { break };
+            let remaining = want - done;
+
+            // Fast path: read a run of physically contiguous whole clusters straight into buf
+            if within == 0 && remaining as u64 >= cluster_bytes {
+                let max_run = core::cmp::min(remaining as u64 / cluster_bytes, (128 / self.fs.sec_per_clus) as u64) as usize;
+                let mut run = 1;
+                while run < max_run && self.clusters.get(idx + run) == Some(&(cluster + run as u32)) {
+                    run += 1;
+                }
+                let bytes = run * cluster_bytes as usize;
+                let sectors = (run as u32 * self.fs.sec_per_clus) as u8;
+                if crate::disk::read_sectors(0, self.fs.cluster_to_sector(cluster), sectors, &mut buf[done..done + bytes]).is_err() {
+                    break;
+                }
+                done += bytes;
+                continue;
+            }
+
+            if crate::disk::read_sectors(0, self.fs.cluster_to_sector(cluster), self.fs.sec_per_clus as u8, &mut tmp).is_err() {
+                break;
+            }
+            let n = core::cmp::min(remaining, cluster_bytes as usize - within);
+            buf[done..done + n].copy_from_slice(&tmp[within..within + n]);
+            done += n;
+        }
+        done
+    }
+}
+
 impl super::FileSystem for Fat32Fs {
     fn read_file(&self, filename: &str, _uid: u16, _gid: u16) -> Option<Vec<u8>> {
         Fat32::from_disk()?.read_file(filename)
+    }
+
+    fn open_read(self: alloc::sync::Arc<Self>, filename: &str, _uid: u16, _gid: u16) -> Option<alloc::boxed::Box<dyn super::OpenFile>> {
+        let fs = Fat32::from_disk()?;
+        let (cluster, size) = fs.find_file(filename)?;
+        let clusters = fs.chain_clusters(cluster);
+        Some(alloc::boxed::Box::new(Fat32File { fs, clusters, size: size as u64 }))
     }
 
     fn write_file(&self, filename: &str, data: &[u8], _uid: u16, _gid: u16) -> bool {

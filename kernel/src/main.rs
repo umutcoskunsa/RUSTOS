@@ -25,6 +25,8 @@ pub mod ipc;
 pub mod pci;
 pub mod net;
 pub mod graphics;
+pub mod console;
+pub mod vm;
 extern crate alloc;
 
 use core::panic::PanicInfo;
@@ -69,7 +71,7 @@ pub extern "C" fn kernel_main(mmap_ptr: u64, mmap_cnt: u64) -> ! {
             i, entry.base_addr, entry.len, entry.entry_type);
     }
 
-    let mut frame_allocator = unsafe { memory::BootFrameAllocator::init(memory_map) };
+    let mut frame_allocator = unsafe { memory::BitmapFrameAllocator::init(memory_map) };
     
     use x86_64::structures::paging::FrameAllocator;
     if let Some(frame) = frame_allocator.allocate_frame() {

@@ -54,8 +54,9 @@ Focus: Making the OS usable for real applications.
 - [x] Inter-Process Communication (IPC): File Descriptor table, `SYS_SPAWN` process cloning, and Ring-Buffer Pipes with Yieldless Blocking.
 - [x] Signals & Termination: `SYS_KILL`, `SYS_EXIT`, and `#GP` fault recovery avoiding kernel panics.
 
-## Phase 8: Beyond (📍 WE ARE HERE)
-- [x] Network Stack: RTL8139 / VirtIO driver, ARP, IP, UDP, TCP.
+## Phase 8: Beyond
+- [x] Network Stack: RTL8139 driver, ARP, IPv4, UDP.
+- [ ] TCP (not implemented yet — see Phase 11).
 - [x] Graphics Engine: VESA/VBE framebuffer, pixel drawing, 8×8 bitmap font, fill_rect, clear.
 - [x] ext2 Filesystem: A real Linux-compatible filesystem.
 - [x] Advanced Memory Management: User-space dynamic memory mapping (`mmap` / `sbrk`).
@@ -68,6 +69,27 @@ Focus: Making the OS usable for real applications.
 - [x] Load `DOOM1.WAD`: WAD is bundled into the disk image and loaded by the engine.
 - [x] Render the Framebuffer: Blit DOOM's internal pixel buffer to our VESA Graphics Engine.
 - [x] IT RUNS DOOM!
+
+## Phase 10: Foundations (Completed — see Phase10_Report.md)
+Focus: Removing the shortcuts that would break as the system grows.
+- [x] Bootloader: load the kernel straight to 1MB+ in unreal mode (no more 256KB size cap); identity map 1GB.
+- [x] Physical memory: bitmap frame allocator that can free frames; contiguous allocations for DMA.
+- [x] Process teardown: zombies keep their status until reaped; reaping frees page tables, user pages and the kernel stack.
+- [x] `wait4`/`waitpid` with blocking, `WNOHANG` and Linux-style exit statuses; orphans re-parented to init.
+- [x] Per-process uid/gid and working directory (`chdir`, `getcwd`, `setuid`, ...), inherited by children.
+- [x] User address spaces live entirely in PML4 slot 1 (fixes heaps shared between processes).
+- [x] Files opened read-only stream from disk; writable files flush on last close; `O_CREAT/O_TRUNC/O_APPEND`.
+- [x] Pipes report EOF / EPIPE; blocking reads and writes; `dup2`.
+- [x] `fork` + `execve` with argv; user faults kill only the faulting process.
+- [x] Ring 3 init + shell (`sh` with pipes, redirection, background jobs) and `ls`, `cat`, `echo`, `wc`.
+- [x] Headless test suite: `make test` boots QEMU and drives the shells over serial.
+
+## Phase 11: Next (📍 WE ARE HERE)
+- [ ] TCP on top of the existing IPv4 stack.
+- [ ] Copy-on-write `fork` and demand paging (lazy stacks, file-backed `mmap`).
+- [ ] Signals beyond SIGKILL (handlers, Ctrl-C to the foreground job).
+- [ ] Run processes on the Application Processors (start their LAPIC timers).
+- [ ] Commit the doomgeneric port sources (`doomgeneric/`, `Makefile.mynewos`) so DOOM builds from a clean clone.
 
 ---
 *Reference: This roadmap is heavily inspired by modern Rust bare-metal development patterns, like those found in [Phil Opp's Writing an OS in Rust](https://os.phil-opp.com/).*

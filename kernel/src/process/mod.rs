@@ -1,22 +1,37 @@
-/// Process management: load ELF binaries, track process state, run in Ring 3.
+/// Process management: load ELF binaries into isolated address spaces, schedule
+/// them round-robin on Ring 3, and handle the fork/exec/exit/wait life cycle.
 ///
-/// For now processes share the kernel page table (full isolation comes later).
-/// This is safe because user code runs at Ring 3 and cannot access kernel pages
-/// (they are mapped without the USER_ACCESSIBLE flag).
+/// Life cycle: a process that exits (or is killed) becomes a Zombie that keeps
+/// its PID, exit status, kernel stack and address space until it is reaped -
+/// by its parent through wait(), or by the kernel console for processes whose
+/// parent is the kernel (PID 0). Reaping frees the kernel stack, every user
+/// page and page table, and the PML4.
+use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
-use x86_64::structures::paging::FrameAllocator;
+use x86_64::instructions::interrupts::without_interrupts;
+use crate::fs::Creds;
 use crate::gdt;
+use crate::ipc::FileDescriptor;
+use crate::vm;
 
 /// Next PID to assign (starts at 1; 0 = kernel)
 static NEXT_PID: AtomicUsize = AtomicUsize::new(1);
 
-// We no longer use a global CURRENT_PID. It is now stored in PerCpu (gdt.rs).
+const KERNEL_STACK_SIZE: usize = 64 * 1024;
+const STACK_CANARY: u64 = 0xDEADBEEF_CAFEBABE;
 
-/// Size of the per-process user stack
-const USER_STACK_SIZE: usize = 1024 * 1024; // 1 MiB
+/// Software interrupt used to give up the CPU from kernel code (see context_switch.s)
+pub const YIELD_VECTOR: u8 = 0x81;
+
+/// Wait statuses use the Linux encoding: exit code in bits 8..15 for a normal
+/// exit, or the terminating signal number in bits 0..6.
+pub fn exit_status(code: u8) -> i64 { (code as i64) << 8 }
+pub const SIGKILL: i64 = 9;
+pub const SIGSEGV: i64 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessState {
@@ -26,7 +41,9 @@ pub enum ProcessState {
     Zombie(i64),
 }
 
+/// Register frame built by the timer/yield entry stubs in context_switch.s.
 #[repr(C)]
+#[derive(Default)]
 pub struct InterruptFrame {
     pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
     pub r11: u64, pub r10: u64, pub r9:  u64, pub r8:  u64,
@@ -37,407 +54,608 @@ pub struct InterruptFrame {
     pub rip: u64, pub cs:  u64, pub rflags: u64, pub rsp:  u64, pub ss:  u64,
 }
 
-pub struct Process {
-    pub pid:          usize,
-    pub name:         alloc::string::String,
-    pub state:        ProcessState,
-    pub cr3:          u64,                     // Physical address of this process's PML4
-    pub kernel_stack: alloc::boxed::Box<[u8]>, // Ring 0 stack allocation
-    pub kernel_rsp:   u64,                     // RSP referencing the InterruptFrame
-    pub fd_table:     alloc::vec::Vec<Option<crate::ipc::FileDescriptor>>,
-    pub heap_end:     u64,                     // Current program break (for sbrk)
+/// User register state saved by the SYSCALL entry stub (syscall/mod.rs).
+/// Field order matches the push order there (last pushed = first field).
+#[repr(C)]
+#[derive(Default)]
+pub struct SyscallFrame {
+    pub rax: u64, pub r9: u64, pub r8: u64, pub r10: u64,
+    pub rdx: u64, pub rsi: u64, pub rdi: u64,
+    pub r15: u64, pub r14: u64, pub r13: u64, pub r12: u64,
+    pub rbx: u64, pub rbp: u64,
+    pub r11: u64,      // user RFLAGS
+    pub rcx: u64,      // user RIP
+    pub user_rsp: u64,
 }
 
-// We no longer use a global KERNEL_THREAD_RSP. It is now stored in PerCpu (gdt.rs).
+pub struct Process {
+    pub pid:          usize,
+    /// Parent PID; 0 means the kernel console is the parent
+    pub ppid:         usize,
+    pub name:         String,
+    pub state:        ProcessState,
+    pub cr3:          u64,                     // Physical address of this process's PML4
+    pub kernel_stack: Box<[u8]>,               // Ring 0 stack allocation
+    pub kernel_rsp:   u64,                     // RSP referencing the InterruptFrame
+    pub fd_table:     Vec<Option<FileDescriptor>>,
+    pub heap_end:     u64,                     // Current program break (brk)
+    pub mmap_end:     u64,                     // Next free address for anonymous mmap
+    pub uid:          u16,
+    pub gid:          u16,
+    pub cwd:          String,
+    /// True while some CPU may still be executing on this process's kernel stack.
+    /// Set when the process is scheduled in; cleared by the next schedule on that
+    /// CPU after it switched away. A Ready process is only picked when it is not
+    /// on a CPU, and a Zombie is only reaped when it is not on a CPU.
+    pub on_cpu:       bool,
+}
 
 /// Global process table
 lazy_static! {
     pub static ref PROCESS_TABLE: Mutex<Vec<Process>> = Mutex::new(Vec::new());
 }
 
-/// Spawn a new process from an ELF binary.
-/// Creates an fully isolated page table with its own PML4, mapping the kernel
-/// in the bottom half and the user ELF + stack in the upper half.
-pub fn spawn(elf_bytes: &[u8], name: &str) -> Result<usize, &'static str> {
-    if !crate::elf::is_elf(elf_bytes) {
-        return Err("Not an ELF binary");
-    }
-
-    x86_64::instructions::interrupts::without_interrupts(|| {
-        // 1. Allocate a new physical frame for the process PML4
-        let mut root_frame = {
-            let mut fa = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
-            fa.as_mut().unwrap().allocate_frame().ok_or("No frames for PML4")?
-        };
-        let new_pml4_phys = root_frame.start_address().as_u64();
-        
-        // 2. Ensure the new PML4 is accessible to the kernel (Identity Map it)
-        crate::memory::map_identity_region(new_pml4_phys, new_pml4_phys + 4096);
-
-        // 3. Clear the user space PML4[1] and copy all other kernel mappings
-        //    from the current active PML4 (identity map, heap, recursive, etc.)
-        let current_cr3 = read_cr3();
-        let current_pml4 = unsafe { &*(current_cr3 as *const x86_64::structures::paging::PageTable) };
-        
-        let new_pml4 = unsafe { &mut *(new_pml4_phys as *mut x86_64::structures::paging::PageTable) };
-        for i in 0..512 {
-            if i == 1 {
-                new_pml4[i].set_unused(); // User Space (0x80_0000_0000 to 0x100_0000_0000)
-            } else if i == 511 {
-                // Self-referential recursive mapping for the new isolated page table
-                use x86_64::{PhysAddr, structures::paging::PageTableFlags};
-                new_pml4[i].set_addr(
-                    PhysAddr::new(new_pml4_phys),
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-                );
-            } else {
-                new_pml4[i] = current_pml4[i].clone(); // Kernel memory (Heap, Identity, Recursive)
-            }
-        }
-
-        // 3. Switch CR3 to the new process page table.
-        // This is safe because PML4[0] is identical to the old table, and the
-        // kernel executes entirely within PML4[0].
-        unsafe { write_cr3(new_pml4_phys); }
-
-        // 4. Map ELF segments and load data into the NEW isolated address space
-        if let Err(e) = map_elf_segments(elf_bytes) {
-            unsafe { write_cr3(current_cr3); }
-            return Err(e);
-        }
-        let entry_point = match crate::elf::load(elf_bytes) {
-            Ok(ep) => ep,
-            Err(e) => {
-                unsafe { write_cr3(current_cr3); }
-                crate::serial_println!("PROCESS: ELF load failed: {:?}", e);
-                return Err("ELF load failed (check serial for details)");
-            }
-        };
-
-        // 5. Map the user stack in the new address space
-        let stack_base = crate::userspace::USER_STACK_VIRT - USER_STACK_SIZE as u64;
-        if let Err(e) = map_user_accessible(stack_base, USER_STACK_SIZE) {
-            unsafe { write_cr3(current_cr3); }
-            return Err(e);
-        }
-        let stack_top = crate::userspace::USER_STACK_VIRT; // 16-byte aligned
-
-        // 6. Restore the kernel's original CR3
-        unsafe { write_cr3(current_cr3); }
-
-        // 7. Craft the initial interrupt stack frame manually on the kernel stack
-        let kernel_stack = alloc::vec![0u8; 64 * 1024].into_boxed_slice();
-        let kernel_stack_end = (kernel_stack.as_ptr() as u64 + kernel_stack.len() as u64) & !0xFu64;
-        
-        let frame_ptr = (kernel_stack_end - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
-        unsafe {
-            // Write a "Canary" at the very bottom of the stack
-            let canary_ptr = kernel_stack.as_ptr() as *mut u64;
-            canary_ptr.write_volatile(0xDEADBEEF_CAFEBABE);
-
-            core::ptr::write(frame_ptr, InterruptFrame {
-                rax: 0, rbx: 0, rcx: 0, rdx: 0, rsi: 0, rdi: 0, rbp: 0,
-                r8: 0, r9: 0, r10: 0, r11: 0, r12: 0, r13: 0, r14: 0, r15: 0,
-                sentinel: 0x12345678,
-                error_code: 0,
-                rip: entry_point,
-                cs:  gdt::get_user_code_selector().0 as u64,     // Ring 3 Code
-                rflags: 0x202,     // Interrupts Enabled
-                rsp: stack_top,
-                ss:  gdt::get_user_data_selector().0 as u64,     // Ring 3 Data
-            });
-        }
-
-        let kernel_rsp = frame_ptr as u64;
-
-        let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
-        
-        let mut fd_table = alloc::vec::Vec::new();
-        fd_table.push(Some(crate::ipc::FileDescriptor::StandardInput));
-        fd_table.push(Some(crate::ipc::FileDescriptor::StandardOutput));
-        fd_table.push(Some(crate::ipc::FileDescriptor::StandardError));
-
-        let proc = Process {
-            pid,
-            name: alloc::string::String::from(name),
-            state: ProcessState::Ready,
-            cr3: new_pml4_phys,
-            kernel_stack,
-            kernel_rsp,
-            fd_table,
-            // Heap starts at 0x0000_0040_0000_0000 - well above user ELF (0x80_0000_0000)
-            // and well below the stack. 1 GiB of address space for the heap.
-            heap_end: 0x0000_0010_0000_0000,
-        };
-
-        PROCESS_TABLE.lock().push(proc);
-        crate::serial_println!(
-            "PROCESS: Isolated PID {} ({}) CR3={:#x} entry={:#x} rsp={:#x}",
-            pid, name, new_pml4_phys, entry_point, stack_top
-        );
-        Ok(pid)
-    })
+/// What a new process inherits from whoever creates it.
+pub struct SpawnContext {
+    pub ppid: usize,
+    pub creds: Creds,
+    pub cwd: String,
+    pub fd_table: Vec<Option<FileDescriptor>>,
 }
 
+impl SpawnContext {
+    /// The calling process on this CPU, or the kernel console.
+    pub fn current() -> Self {
+        let pid = current_pid();
+        if pid != 0 {
+            let ctx = without_interrupts(|| {
+                PROCESS_TABLE.lock().iter().find(|p| p.pid == pid).map(|p| SpawnContext {
+                    ppid: pid,
+                    creds: Creds { uid: p.uid, gid: p.gid },
+                    cwd: p.cwd.clone(),
+                    fd_table: p.fd_table.clone(),
+                })
+            });
+            if let Some(ctx) = ctx {
+                return ctx;
+            }
+        }
+        let k = crate::fs::KERNEL_CONTEXT.lock();
+        SpawnContext {
+            ppid: 0,
+            creds: k.creds,
+            cwd: k.cwd.clone(),
+            fd_table: alloc::vec![
+                Some(FileDescriptor::StandardInput),
+                Some(FileDescriptor::StandardOutput),
+                Some(FileDescriptor::StandardError),
+            ],
+        }
+    }
+}
+
+pub fn current_pid() -> usize {
+    gdt::get_per_cpu().current_pid
+}
+
+// ---------------------------------------------------------------------------
+// Program images
+// ---------------------------------------------------------------------------
+
+struct Image {
+    cr3: u64,
+    entry: u64,
+    rsp: u64,
+}
+
+/// Build a fresh address space containing the ELF image and an argv stack.
+fn load_image(elf: &[u8], argv: &[String]) -> Result<Image, &'static str> {
+    let cr3 = vm::new_address_space().map_err(|_| "Out of memory")?;
+    match build_image(cr3, elf, argv) {
+        Ok((entry, rsp)) => Ok(Image { cr3, entry, rsp }),
+        Err(e) => {
+            vm::free_address_space(cr3);
+            Err(e)
+        }
+    }
+}
+
+fn build_image(cr3: u64, elf: &[u8], argv: &[String]) -> Result<(u64, u64), &'static str> {
+    let info = crate::elf::parse(elf).map_err(|e| {
+        crate::serial_println!("PROCESS: ELF parse failed: {:?}", e);
+        "Invalid ELF binary"
+    })?;
+
+    let stack_bottom = vm::USER_STACK_TOP - vm::USER_STACK_SIZE;
+    for seg in &info.segments {
+        if !vm::is_user_range(seg.vaddr, seg.memsz) || seg.vaddr + seg.memsz > stack_bottom {
+            return Err("ELF segment outside user memory");
+        }
+        vm::ensure_user_range(cr3, seg.vaddr, seg.memsz).map_err(|_| "Out of memory")?;
+        vm::copy_to_user(cr3, seg.vaddr, &elf[seg.offset as usize..(seg.offset + seg.filesz) as usize])
+            .map_err(|_| "ELF load failed")?;
+        // Zero the .bss tail explicitly (the page may be shared with another segment)
+        let zeros = [0u8; 256];
+        let mut addr = seg.vaddr + seg.filesz;
+        while addr < seg.vaddr + seg.memsz {
+            let n = core::cmp::min(zeros.len() as u64, seg.vaddr + seg.memsz - addr);
+            vm::copy_to_user(cr3, addr, &zeros[..n as usize]).map_err(|_| "ELF load failed")?;
+            addr += n;
+        }
+    }
+
+    vm::ensure_user_range(cr3, stack_bottom, vm::USER_STACK_SIZE).map_err(|_| "Out of memory")?;
+    let rsp = setup_user_stack(cr3, argv)?;
+    Ok((info.entry, rsp))
+}
+
+/// Lay out argc/argv on the new stack the way the SysV ABI expects at _start:
+/// [rsp] = argc, then argv pointers, NULL, envp NULL, auxv AT_NULL; strings above.
+fn setup_user_stack(cr3: u64, argv: &[String]) -> Result<u64, &'static str> {
+    let fail = |_| "Failed to build user stack";
+    let mut sp = vm::USER_STACK_TOP;
+    let mut ptrs = Vec::with_capacity(argv.len());
+    for arg in argv {
+        sp -= arg.len() as u64 + 1;
+        vm::copy_to_user(cr3, sp, arg.as_bytes()).map_err(fail)?;
+        vm::copy_to_user(cr3, sp + arg.len() as u64, &[0]).map_err(fail)?;
+        ptrs.push(sp);
+    }
+
+    let mut words: Vec<u64> = Vec::with_capacity(ptrs.len() + 5);
+    words.push(argv.len() as u64);
+    words.extend_from_slice(&ptrs);
+    words.extend_from_slice(&[0, 0, 0, 0]); // argv NULL, envp NULL, auxv AT_NULL pair
+
+    sp = (sp - words.len() as u64 * 8) & !0xF;
+    let bytes = unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+    vm::copy_to_user(cr3, sp, bytes).map_err(fail)?;
+    Ok(sp)
+}
+
+/// Allocate a kernel stack with `frame` on top, ready for the context switch stub.
+fn new_kernel_stack(frame: InterruptFrame) -> (Box<[u8]>, u64) {
+    let stack = alloc::vec![0u8; KERNEL_STACK_SIZE].into_boxed_slice();
+    let top = (stack.as_ptr() as u64 + stack.len() as u64) & !0xF;
+    let frame_ptr = (top - core::mem::size_of::<InterruptFrame>() as u64) as *mut InterruptFrame;
+    unsafe {
+        (stack.as_ptr() as *mut u64).write_volatile(STACK_CANARY);
+        core::ptr::write(frame_ptr, frame);
+    }
+    (stack, frame_ptr as u64)
+}
+
+fn user_frame(rip: u64, rsp: u64) -> InterruptFrame {
+    InterruptFrame {
+        sentinel: 0x12345678,
+        rip,
+        cs: gdt::get_user_code_selector().0 as u64,
+        rflags: 0x202, // Interrupts enabled
+        rsp,
+        ss: gdt::get_user_data_selector().0 as u64,
+        ..Default::default()
+    }
+}
+
+/// Spawn a new process running `elf` with the given argv.
+pub fn spawn(elf: &[u8], name: &str, argv: &[String], ctx: SpawnContext) -> Result<usize, &'static str> {
+    let image = load_image(elf, argv)?;
+    let (kernel_stack, kernel_rsp) = new_kernel_stack(user_frame(image.entry, image.rsp));
+    let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
+
+    let proc = Process {
+        pid,
+        ppid: ctx.ppid,
+        name: String::from(name),
+        state: ProcessState::Ready,
+        cr3: image.cr3,
+        kernel_stack,
+        kernel_rsp,
+        fd_table: ctx.fd_table,
+        heap_end: vm::USER_HEAP_BASE,
+        mmap_end: vm::USER_MMAP_BASE,
+        uid: ctx.creds.uid,
+        gid: ctx.creds.gid,
+        cwd: ctx.cwd,
+        on_cpu: false,
+    };
+    without_interrupts(|| PROCESS_TABLE.lock().push(proc));
+    crate::serial_println!(
+        "PROCESS: Spawned PID {} ({}) CR3={:#x} entry={:#x} rsp={:#x}",
+        pid, name, image.cr3, image.entry, image.rsp
+    );
+    Ok(pid)
+}
+
+/// fork(): duplicate the calling process. The child resumes from the same
+/// syscall with a return value of 0.
+pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
+    let me = current_pid();
+    let parent = without_interrupts(|| {
+        PROCESS_TABLE.lock().iter().find(|p| p.pid == me).map(|p| {
+            (p.cr3, p.name.clone(), p.fd_table.clone(), p.heap_end, p.mmap_end, p.uid, p.gid, p.cwd.clone())
+        })
+    });
+    let (parent_cr3, name, fd_table, heap_end, mmap_end, uid, gid, cwd) = parent.ok_or("No current process")?;
+
+    let cr3 = vm::new_address_space().map_err(|_| "Out of memory")?;
+    if vm::clone_user_space(parent_cr3, cr3).is_err() {
+        vm::free_address_space(cr3);
+        return Err("Out of memory");
+    }
+
+    let mut regs = user_frame(frame.rcx, frame.user_rsp);
+    regs.rflags = frame.r11 | 0x200;
+    regs.rax = 0; // fork() returns 0 in the child
+    regs.rbx = frame.rbx; regs.rcx = frame.rcx; regs.rdx = frame.rdx;
+    regs.rsi = frame.rsi; regs.rdi = frame.rdi; regs.rbp = frame.rbp;
+    regs.r8 = frame.r8; regs.r9 = frame.r9; regs.r10 = frame.r10; regs.r11 = frame.r11;
+    regs.r12 = frame.r12; regs.r13 = frame.r13; regs.r14 = frame.r14; regs.r15 = frame.r15;
+    let (kernel_stack, kernel_rsp) = new_kernel_stack(regs);
+
+    let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
+    let child = Process {
+        pid, ppid: me, name, state: ProcessState::Ready, cr3, kernel_stack, kernel_rsp,
+        fd_table, heap_end, mmap_end, uid, gid, cwd, on_cpu: false,
+    };
+    without_interrupts(|| PROCESS_TABLE.lock().push(child));
+    crate::serial_println!("PROCESS: PID {} forked child PID {}", me, pid);
+    Ok(pid)
+}
+
+/// execve(): replace the calling process's program. On success the syscall
+/// returns into the new program's entry point (by rewriting `frame`).
+pub fn exec_current(frame: &mut SyscallFrame, elf: &[u8], name: &str, argv: &[String]) -> Result<(), &'static str> {
+    let image = load_image(elf, argv)?;
+    let me = current_pid();
+    let old_cr3 = without_interrupts(|| {
+        PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == me).map(|p| {
+            p.name = String::from(name);
+            p.heap_end = vm::USER_HEAP_BASE;
+            p.mmap_end = vm::USER_MMAP_BASE;
+            core::mem::replace(&mut p.cr3, image.cr3)
+        })
+    });
+    let Some(old_cr3) = old_cr3 else {
+        vm::free_address_space(image.cr3);
+        return Err("No current process");
+    };
+
+    // Switch to the new address space, then release the old one
+    unsafe { write_cr3(image.cr3); }
+    vm::free_address_space(old_cr3);
+
+    *frame = SyscallFrame { rcx: image.entry, r11: 0x202, user_rsp: image.rsp, ..Default::default() };
+    crate::serial_println!("PROCESS: PID {} exec'd {} (entry={:#x})", me, name, image.entry);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Scheduling
+// ---------------------------------------------------------------------------
+
+/// Timer interrupt (vector 32): count the tick, then pick the next context.
 #[no_mangle]
 pub extern "C" fn process_schedule(old_rsp: u64) -> u64 {
-    // 1. Tick and acknowledge hardware timer
-    crate::interrupts::TICK_COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    crate::interrupts::TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     crate::apic::end_of_interrupt();
+    schedule(old_rsp)
+}
 
-    let mut table = PROCESS_TABLE.lock();
-    let per_cpu = crate::gdt::get_per_cpu();
-    
+/// Voluntary yield (int YIELD_VECTOR) from kernel code.
+#[no_mangle]
+pub extern "C" fn process_yield(old_rsp: u64) -> u64 {
+    schedule(old_rsp)
+}
+
+/// Give up the CPU. Used by blocking syscalls after marking the process Blocked,
+/// and by exit after marking it a Zombie.
+pub fn yield_now() {
+    unsafe { core::arch::asm!("int 0x81"); }
+}
+
+fn schedule(old_rsp: u64) -> u64 {
+    let per_cpu = gdt::get_per_cpu();
+
     // Safety Guard: If the core hasn't finished GDT/TSS init, do not attempt to schedule.
-    // This prevents the AP from crashing if the timer fires before gdt::init completes.
     if per_cpu.tss_ptr == 0 {
         return old_rsp;
     }
 
+    // Interrupts are off here and every other holder of this lock disables them,
+    // so this cannot deadlock against code interrupted on this CPU.
+    let mut table = PROCESS_TABLE.lock();
     let current_pid = per_cpu.current_pid;
 
-    // 2. Save current RSP
-    if current_pid != 0 {
-        if let Some(p) = table.iter_mut().find(|x| x.pid == current_pid) {
-            // Check for stack overflow (at the bottom)
-            let canary = unsafe { (p.kernel_stack.as_ptr() as *const u64).read_volatile() };
-            if canary != 0xDEADBEEF_CAFEBABE {
-                crate::serial_println!("PANIC [CPU {}]: Stack overflow detected on PID {}! Canary={:#x}", 
-                    crate::apic::local_id(), p.pid, canary);
+    // The process this CPU switched away from last time is now fully off its
+    // kernel stack: it may be resumed elsewhere, or reaped if it is a zombie.
+    if per_cpu.left_pid != 0 {
+        let left = core::mem::replace(&mut per_cpu.left_pid, 0);
+        let mut zombie_parent = None;
+        if let Some(p) = table.iter_mut().find(|p| p.pid == left) {
+            p.on_cpu = false;
+            if let ProcessState::Zombie(_) = p.state {
+                zombie_parent = Some(p.ppid);
             }
+        }
+        if let Some(ppid) = zombie_parent {
+            wake(&mut table, ppid);
+        }
+    }
 
-            p.kernel_rsp = old_rsp; // Save the exact interruption frame pointer
+    // Save the interrupted context
+    let mut current_idx = None;
+    if current_pid != 0 {
+        if let Some(i) = table.iter().position(|p| p.pid == current_pid) {
+            let p = &mut table[i];
+            let canary = unsafe { (p.kernel_stack.as_ptr() as *const u64).read_volatile() };
+            if canary != STACK_CANARY {
+                crate::serial_println!("PANIC [CPU {}]: Kernel stack overflow detected on PID {}!",
+                    crate::apic::local_id(), p.pid);
+            }
+            p.kernel_rsp = old_rsp;
             if p.state == ProcessState::Running {
                 p.state = ProcessState::Ready;
             }
+            current_idx = Some(i);
         }
     } else {
-        // Interrupted the OS Shell thread; stash its stack pointer!
+        // Interrupted the kernel console thread; stash its stack pointer
         per_cpu.shell_rsp = old_rsp;
     }
 
-    // 3. Find next available Ready process via Round-Robin
-    // We filter for Ready processes only to ensure a Running process isn't "stolen" by another core
-    let next_proc = table.iter_mut().find(|x| x.state == ProcessState::Ready);
-    
-    match next_proc {
-        Some(p) => {
-            p.state = ProcessState::Running;
-            per_cpu.current_pid = p.pid;
-            
-            // Re-arm state: Update the TSS so future hardware interrupts use THIS kernel stack
-            let kstack_top = p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64;
-            crate::gdt::set_tss_rsp0(kstack_top);
-            
-            // Validate the frame we're about to load
-            let frame = unsafe { &*(p.kernel_rsp as *const InterruptFrame) };
-            if frame.ss == 0 {
-                crate::serial_println!("PANIC [CPU {}]: Invalid Stack Frame! SS is zero. RIP={:#x}", 
-                    crate::apic::local_id(), frame.rip);
-            }
-            
-            per_cpu.kernel_stack = kstack_top;
-            
-            // Switch Virtual Memory Address Spaces safely!
-            unsafe { write_cr3(p.cr3); }
-            
-            // crate::serial_println!("SCHED [CPU {}]: switching to PID {} ({}). RSP={:#x}", 
-            //    crate::apic::local_id(), p.pid, p.name, p.kernel_rsp);
-            p.kernel_rsp // Hand physical CPU execution to this process's context!
-        },
-        None => {
-            // No processes are active! Retreat to the Shell Thread.
-            per_cpu.current_pid = 0;
-            let shell_rsp = per_cpu.shell_rsp;
-            
-            // If shell_rsp is 0, we were already in the shell and no processes ever launched,
-            // so we just return the same old_rsp!
-            if shell_rsp == 0 { return old_rsp; }
+    // Round-robin: look at the processes after the current one first
+    let n = table.len();
+    let start = current_idx.map_or(0, |i| i + 1);
+    let next = (0..n).map(|k| (start + k) % n).find(|&i| {
+        let p = &table[i];
+        p.state == ProcessState::Ready && (!p.on_cpu || p.pid == current_pid)
+    });
 
-            // Otherwise, we exited from processes and are jumping back to Shell.
-            unsafe { write_cr3(0x70000); } // Identity Map
-            // crate::serial_println!("SCHED [CPU {}]: returning to Shell. RSP={:#x}", 
-            //     crate::apic::local_id(), shell_rsp);
-            shell_rsp 
+    match next {
+        Some(i) => {
+            let p = &mut table[i];
+            if p.pid != current_pid && current_pid != 0 {
+                per_cpu.left_pid = current_pid;
+            }
+            p.state = ProcessState::Running;
+            p.on_cpu = true;
+            per_cpu.current_pid = p.pid;
+
+            // Future interrupts and syscalls from Ring 3 use this process's kernel stack
+            let kstack_top = (p.kernel_stack.as_ptr() as u64 + p.kernel_stack.len() as u64) & !0xF;
+            gdt::set_tss_rsp0(kstack_top);
+            per_cpu.kernel_stack = kstack_top;
+
+            unsafe { write_cr3(p.cr3); }
+            p.kernel_rsp
+        }
+        None => {
+            let shell_rsp = per_cpu.shell_rsp;
+            if shell_rsp == 0 {
+                // Nothing else to run on this CPU: keep going with what we have
+                return old_rsp;
+            }
+            if current_pid != 0 {
+                per_cpu.left_pid = current_pid;
+            }
+            per_cpu.current_pid = 0;
+            unsafe { write_cr3(crate::memory::KERNEL_PML4); }
+            shell_rsp
         }
     }
 }
 
-/// Terminate the current process and trigger the next schedule instantly
-pub fn exit(code: u64) -> ! {
-    let per_cpu = crate::gdt::get_per_cpu();
-    let pid = per_cpu.current_pid;
-    crate::serial_println!("PROCESS: PID {} exited symmetrically with code {}", pid, code);
-
-    {
-        let mut table = PROCESS_TABLE.lock();
-        if let Some(p) = table.iter_mut().find(|x| x.pid == pid) {
-            p.state = ProcessState::Zombie(code as i64);
+fn wake(table: &mut Vec<Process>, pid: usize) {
+    if let Some(p) = table.iter_mut().find(|p| p.pid == pid) {
+        if p.state == ProcessState::Blocked {
+            p.state = ProcessState::Ready;
         }
     }
+}
 
-    // Force an early CPU context switch immediately! (Vector 32 = Timer)
-    unsafe { core::arch::asm!("int 32"); }
-    
-    // Safety fallback
+/// Wake every blocked process (they re-check their wait condition).
+pub fn wake_blocked() {
+    without_interrupts(|| {
+        for p in PROCESS_TABLE.lock().iter_mut() {
+            if p.state == ProcessState::Blocked {
+                p.state = ProcessState::Ready;
+            }
+        }
+    });
+}
+
+/// Mark the calling process Blocked. It stops being scheduled at its next
+/// yield until something wakes it. Callers re-check their condition after
+/// blocking (and before yielding) so a wake-up cannot be lost.
+pub fn block_current() {
+    set_current_state(ProcessState::Blocked);
+}
+
+/// Undo block_current() when the condition became true before yielding.
+pub fn unblock_current() {
+    set_current_state(ProcessState::Running);
+}
+
+fn set_current_state(state: ProcessState) {
+    let me = current_pid();
+    without_interrupts(|| {
+        if let Some(p) = PROCESS_TABLE.lock().iter_mut().find(|p| p.pid == me) {
+            if !matches!(p.state, ProcessState::Zombie(_)) {
+                p.state = state;
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Exit, kill, wait and reaping
+// ---------------------------------------------------------------------------
+
+/// Turn `pid` into a zombie with `status`. Re-parents its children to init (or
+/// the kernel), wakes its parent, and returns its file descriptors so the caller
+/// can drop them after releasing the table lock (closing pipes and flushing
+/// files takes other locks).
+fn mark_exited(table: &mut Vec<Process>, pid: usize, status: i64) -> Vec<Option<FileDescriptor>> {
+    let init_alive = pid != 1 && table.iter().any(|p| p.pid == 1 && !matches!(p.state, ProcessState::Zombie(_)));
+    let new_parent = if init_alive { 1 } else { 0 };
+    let mut orphaned_zombie = false;
+    for child in table.iter_mut().filter(|c| c.ppid == pid) {
+        child.ppid = new_parent;
+        orphaned_zombie |= matches!(child.state, ProcessState::Zombie(_));
+    }
+    if orphaned_zombie && new_parent != 0 {
+        wake(table, new_parent);
+    }
+
+    let Some(p) = table.iter_mut().find(|p| p.pid == pid) else { return Vec::new() };
+    p.state = ProcessState::Zombie(status);
+    let fds = core::mem::take(&mut p.fd_table);
+    let ppid = p.ppid;
+    wake(table, ppid);
+    fds
+}
+
+fn describe_status(status: i64) -> String {
+    if status & 0x7F == 0 {
+        alloc::format!("exited with code {}", (status >> 8) & 0xFF)
+    } else {
+        alloc::format!("was killed by signal {}", status & 0x7F)
+    }
+}
+
+/// Terminate the calling process with a wait status and switch away for good.
+pub fn exit_current(status: i64) -> ! {
+    let pid = current_pid();
+    let fds = without_interrupts(|| mark_exited(&mut PROCESS_TABLE.lock(), pid, status));
+    drop(fds);
+    crate::serial_println!("PROCESS: PID {} {}", pid, describe_status(status));
+
+    yield_now();
+    // A zombie is never scheduled again
     loop { x86_64::instructions::hlt(); }
 }
 
-/// Terminate a process by PID
-pub fn kill(pid: usize) -> Result<(), &'static str> {
-    let mut table = PROCESS_TABLE.lock();
-    if let Some(p) = table.iter_mut().find(|x| x.pid == pid) {
+/// Terminate a process by PID. Only root or the owner may kill a process.
+pub fn kill(pid: usize, sender: Creds) -> Result<(), &'static str> {
+    if pid != 0 && pid == current_pid() {
+        exit_current(SIGKILL);
+    }
+    let fds = without_interrupts(|| {
+        let mut table = PROCESS_TABLE.lock();
+        let p = table.iter().find(|p| p.pid == pid).ok_or("Process not found")?;
         if let ProcessState::Zombie(_) = p.state {
             return Err("Process is already a zombie");
         }
-        p.state = ProcessState::Zombie(-1); // -1 signifies killed
-        crate::serial_println!("PROCESS: PID {} ({}) was killed", pid, p.name);
-        Ok(())
-    } else {
-        Err("Process not found")
+        if sender.uid != 0 && sender.uid != p.uid {
+            return Err("Permission denied");
+        }
+        Ok(mark_exited(&mut table, pid, SIGKILL))
+    })?;
+    drop(fds);
+    crate::serial_println!("PROCESS: PID {} was killed", pid);
+    Ok(())
+}
+
+/// Free everything a reaped process still owns.
+fn destroy(p: Process) {
+    vm::free_address_space(p.cr3);
+    drop(p); // kernel stack and any remaining descriptors
+}
+
+/// Take a reapable zombie out of the table: a child of `parent` matching `pid_sel`
+/// (-1 = any) that no CPU is still running on.
+fn take_zombie(table: &mut Vec<Process>, parent: usize, pid_sel: i64) -> Option<Process> {
+    let i = table.iter().position(|p| {
+        p.ppid == parent
+            && (pid_sel == -1 || p.pid as i64 == pid_sel)
+            && matches!(p.state, ProcessState::Zombie(_))
+            && !p.on_cpu
+    })?;
+    Some(table.remove(i))
+}
+
+pub enum WaitResult {
+    Reaped(usize, i64),
+    StillRunning, // WNOHANG and no child has exited yet
+    NoChildren,
+}
+
+/// waitpid() for the calling process. Blocks until a matching child exits
+/// unless `nohang` is set.
+pub fn wait(pid_sel: i64, nohang: bool) -> WaitResult {
+    let me = current_pid();
+    loop {
+        enum Step { Got(Process), NoChildren, NoHang, Block }
+        let step = without_interrupts(|| {
+            let mut table = PROCESS_TABLE.lock();
+            let has_child = table.iter().any(|p| p.ppid == me && (pid_sel == -1 || p.pid as i64 == pid_sel));
+            if !has_child {
+                return Step::NoChildren;
+            }
+            if let Some(z) = take_zombie(&mut table, me, pid_sel) {
+                return Step::Got(z);
+            }
+            if nohang {
+                return Step::NoHang;
+            }
+            // Still holding the lock, so a child cannot exit between the check and this
+            if let Some(p) = table.iter_mut().find(|p| p.pid == me) {
+                p.state = ProcessState::Blocked;
+            }
+            Step::Block
+        });
+        match step {
+            Step::Got(z) => {
+                let (pid, status) = (z.pid, match z.state { ProcessState::Zombie(s) => s, _ => 0 });
+                destroy(z);
+                return WaitResult::Reaped(pid, status);
+            }
+            Step::NoChildren => return WaitResult::NoChildren,
+            Step::NoHang => return WaitResult::StillRunning,
+            Step::Block => yield_now(),
+        }
+    }
+}
+
+/// Reap every exited child of the kernel console. Returns (pid, status) pairs.
+pub fn reap_kernel_children() -> Vec<(usize, i64)> {
+    let mut reaped = Vec::new();
+    loop {
+        let z = without_interrupts(|| take_zombie(&mut PROCESS_TABLE.lock(), 0, -1));
+        let Some(z) = z else { break };
+        let status = match z.state { ProcessState::Zombie(s) => s, _ => 0 };
+        reaped.push((z.pid, status));
+        destroy(z);
+    }
+    reaped
+}
+
+/// Block the kernel console until child `pid` exits; returns its wait status.
+/// Other exited kernel children are reaped along the way.
+pub fn wait_kernel_child(pid: usize) -> i64 {
+    loop {
+        for (reaped, status) in reap_kernel_children() {
+            if reaped == pid {
+                return status;
+            }
+        }
+        let exists = without_interrupts(|| PROCESS_TABLE.lock().iter().any(|p| p.pid == pid));
+        if !exists {
+            return 0; // re-parented away or already reaped
+        }
+        x86_64::instructions::interrupts::enable_and_hlt();
     }
 }
 
 // ---- CR3 helpers ----
 
-fn read_cr3() -> u64 {
+pub fn read_cr3() -> u64 {
     let cr3: u64;
     unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3); }
-    cr3
+    cr3 & !0xFFF
 }
 
 unsafe fn write_cr3(val: u64) {
     unsafe { core::arch::asm!("mov cr3, {}", in(reg) val); }
-}
-
-// ---- Memory helpers ----
-
-/// For each PT_LOAD segment in the ELF, allocate physical frames and map
-/// the virtual address range with USER_ACCESSIBLE so Ring 3 can execute it.
-fn map_elf_segments(elf_bytes: &[u8]) -> Result<(), &'static str> {
-    if elf_bytes.len() < 64 { return Err("ELF too small"); }
-
-    let hdr = unsafe { &*(elf_bytes.as_ptr() as *const crate::elf::Elf64Header) };
-    let ph_offset  = hdr.e_phoff  as usize;
-    let ph_entsize = hdr.e_phentsize as usize;
-    let ph_count   = hdr.e_phnum  as usize;
-
-    if ph_offset + ph_entsize * ph_count > elf_bytes.len() {
-        return Err("ELF program headers out of bounds");
-    }
-
-    for i in 0..ph_count {
-        let ph = unsafe {
-            &*(elf_bytes[ph_offset + i * ph_entsize..].as_ptr()
-                as *const crate::elf::Elf64ProgramHeader)
-        };
-        if ph.p_type != 1 { continue; } // PT_LOAD only
-
-        let vaddr = ph.p_vaddr;
-        let memsz = ph.p_memsz as usize;
-
-        // Align down/up to page boundaries
-        let page_start = vaddr & !0xFFF;
-        let page_end   = (vaddr + memsz as u64 + 0xFFF) & !0xFFF;
-        let num_pages  = ((page_end - page_start) / 4096) as usize;
-
-        crate::serial_println!("PROCESS: Mapping ELF segment {}: {:#x}..{:#x} ({} pages)", 
-            i, page_start, page_end, num_pages);
-
-        map_user_accessible(page_start, num_pages * 4096)?;
-    }
-    Ok(())
-}
-
-/// Map a single user-accessible page at virtual address `virt` inside the
-/// page table identified by `cr3`.  Allocates a fresh physical frame,
-/// temporarily switches to the target CR3, maps the page, then restores
-/// the original CR3.  Used by sys_sbrk / sys_mmap.
-pub fn map_user_page_in(cr3: u64, virt: u64) {
-    use x86_64::{
-        VirtAddr,
-        structures::paging::{Mapper, Page, PageTableFlags, Size4KiB, FrameAllocator},
-    };
-
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
-
-    let frame = {
-        let mut fa = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
-        fa.as_mut().unwrap().allocate_frame().expect("OOM in map_user_page_in")
-    };
-
-    // Identity-map the new frame so we can zero it
-    crate::memory::map_identity_region(
-        frame.start_address().as_u64(),
-        frame.start_address().as_u64() + 4096,
-    );
-
-    // Zero the page so the process gets clean memory (no data leaks)
-    unsafe {
-        let ptr = frame.start_address().as_u64() as *mut u8;
-        core::ptr::write_bytes(ptr, 0, 4096);
-    }
-
-    // Switch to the target process page table and map the virtual address
-    let old_cr3 = read_cr3();
-    unsafe { write_cr3(cr3); }
-
-    let mut mapper_guard = crate::memory::GLOBAL_MAPPER.lock();
-    let mut fa_guard     = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
-    let mapper = mapper_guard.as_mut().unwrap();
-    let fa     = fa_guard.as_mut().unwrap();
-
-    let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(virt));
-    unsafe {
-        let _ = mapper.map_to(page, frame, flags, fa);
-    }
-    drop(mapper_guard);
-    drop(fa_guard);
-
-    unsafe { write_cr3(old_cr3); }
-}
-/// Re-map a kernel-heap virtual range to add the USER_ACCESSIBLE flag.
-/// This is needed so Ring 3 code can execute/read/write the pages.
-fn map_user_accessible(virt_start: u64, size: usize) -> Result<(), &'static str> {
-    use x86_64::{
-        VirtAddr,
-        structures::paging::{
-            Mapper, Page, PageTableFlags, Size4KiB,
-            FrameAllocator, // must be in scope for allocate_frame()
-        },
-    };
-
-    let flags = PageTableFlags::PRESENT
-        | PageTableFlags::WRITABLE
-        | PageTableFlags::USER_ACCESSIBLE;
-
-    let mut mapper_guard = crate::memory::GLOBAL_MAPPER.lock();
-    let mut fa_guard     = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
-    let mapper = mapper_guard.as_mut().ok_or("Mapper not init")?;
-    let fa     = fa_guard.as_mut().ok_or("Frame allocator not init")?;
-
-    let num_pages = (size + 4095) / 4096;
-    for p in 0..num_pages {
-        let virt = VirtAddr::new(virt_start + p as u64 * 4096);
-        let page: Page<Size4KiB> = Page::containing_address(virt);
-
-        if let Ok(_phys) = mapper.translate_page(page) {
-            // Page is already mapped (e.g. kernel identity map) -
-            // just update the flags in-place, no unmap needed
-            unsafe {
-                mapper.update_flags(page, flags)
-                    .map_err(|_| "update_flags failed")?.flush();
-            }
-        } else {
-            // Not mapped - allocate a fresh physical frame and map it
-            let frame = fa.allocate_frame().ok_or("Out of physical frames")?;
-            unsafe {
-                mapper.map_to(page, frame, flags, fa)
-                    .map_err(|_| "map_to failed")?.flush();
-            }
-        }
-    }
-    Ok(())
 }
