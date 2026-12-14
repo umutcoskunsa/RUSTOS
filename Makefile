@@ -4,11 +4,13 @@ BUILD_DIR=build
 
 QEMU=qemu-system-x86_64
 QEMU_FLAGS=-fda $(BUILD_DIR)/main_floppy.img -hda $(BUILD_DIR)/disk.img -hdb $(BUILD_DIR)/data.img \
-	-smp 2 -boot order=a -netdev user,id=net0 -device rtl8139,netdev=net0 -vga std
+	-smp 2 -boot order=a -netdev user,id=net0,hostfwd=tcp:127.0.0.1:5555-:8080 \
+	-device rtl8139,netdev=net0 -vga std
 
 # User-space programs bundled onto the FAT32 disk
 USER_RS=hello loop parent child
-USER_C=hello_c iotest keytest init sh ls cat echo wc spin waittest forktest crash memtest sigtest smptest
+USER_C=hello_c iotest keytest init sh ls cat echo wc spin waittest forktest crash memtest sigtest smptest \
+	tcpserve tcpget tcptest
 USER_ELFS=$(addprefix $(BUILD_DIR)/,$(addsuffix .elf,$(USER_RS) $(USER_C)))
 
 # DOOM is optional: it is only built when the doomgeneric port sources are present
@@ -57,7 +59,7 @@ libc_build: libc/libc.a libc/src/crt0.o
 
 # libc sources are NASM/C built by libc/Makefile; this explicit recipe stops make
 # from falling back to its built-in (GNU as) rule for crt0.S
-libc/libc.a libc/src/crt0.o: $(wildcard libc/src/*.c libc/src/*.S libc/include/*.h libc/include/sys/*.h)
+libc/libc.a libc/src/crt0.o: $(wildcard libc/src/*.c libc/src/*.S libc/include/*.h libc/include/*/*.h)
 	$(MAKE) -C libc
 
 $(BUILD_DIR)/%.elf: user/%.rs user/linker.ld

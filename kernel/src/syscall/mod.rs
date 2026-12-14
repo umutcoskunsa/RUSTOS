@@ -51,6 +51,12 @@ pub const SYS_LISTDIR:     u64 = 401; // Custom: (path, buf, len) -> '\n'-separa
 pub const SYS_FRAMES:      u64 = 402; // Custom: physical frames in use (for tests)
 pub const SYS_TCSETPGRP:   u64 = 403; // Custom: (pgid) set the console's foreground group
 pub const SYS_TCGETPGRP:   u64 = 404; // Custom: console foreground group
+// Sockets use custom numbers: Linux's (41..50) collide with getkey/screen_blit/getticks
+pub const SYS_SOCKET:      u64 = 410; // (domain, type, protocol): AF_INET + SOCK_STREAM only
+pub const SYS_CONNECT:     u64 = 411; // (fd, sockaddr*, len)
+pub const SYS_BIND:        u64 = 412; // (fd, sockaddr*, len)
+pub const SYS_LISTEN:      u64 = 413; // (fd, backlog)
+pub const SYS_ACCEPT:      u64 = 414; // (fd, sockaddr*, socklen*)
 
 const ERR: u64 = u64::MAX;
 
@@ -191,6 +197,11 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
         SYS_GETCPU      => sys_getcpu(arg1, arg2),
         SYS_TCSETPGRP   => { crate::console::set_foreground(arg1 as usize); 0 }
         SYS_TCGETPGRP   => crate::console::foreground() as u64,
+        SYS_SOCKET      => sys_socket(arg1, arg2),
+        SYS_CONNECT     => sys_connect(arg1, arg2, arg3),
+        SYS_BIND        => sys_bind(arg1, arg2, arg3),
+        SYS_LISTEN      => sys_listen(arg1, arg2),
+        SYS_ACCEPT      => sys_accept(arg1, arg2, arg3),
         SYS_RENAME      => sys_rename(arg1, arg2, arg3),
         SYS_UNLINK      => sys_unlink(arg1, arg2),
         _               => ERR, // ENOSYS
@@ -376,8 +387,47 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
             h.offset += n as u64;
             n as u64
         }
+        FileDescriptor::Socket(sock) => {
+            let Some(id) = sock.connection() else { return ERR };
+            block_until(|| match crate::net::tcp::recv(id, buf) {
+                crate::net::tcp::IoResult::Done(n) => Some(n as u64),
+                crate::net::tcp::IoResult::Closed => Some(0),
+                crate::net::tcp::IoResult::Error => Some(ERR),
+                crate::net::tcp::IoResult::WouldBlock => None,
+            }).unwrap_or(ERR)
+        }
         _ => ERR, // Can't read from write-only descriptors
     }
+}
+
+/// Run `attempt` until it produces a value, blocking in between. Returns None if
+/// a signal interrupted the wait (EINTR). `attempt` runs again after the
+/// process is marked Blocked so a wake-up that raced with the check is not lost.
+fn block_until<T>(mut attempt: impl FnMut() -> Option<T>) -> Option<T> {
+    loop {
+        if let Some(v) = attempt() {
+            return Some(v);
+        }
+        if crate::signal::interrupted() {
+            return None;
+        }
+        process::block_current();
+        if let Some(v) = attempt() {
+            process::unblock_current();
+            return Some(v);
+        }
+        process::yield_now();
+    }
+}
+
+fn raise_sigpipe() {
+    let me = process::current_pid();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut table = PROCESS_TABLE.lock();
+        if let Some(i) = table.iter().position(|p| p.pid == me) {
+            crate::signal::post(&mut table, i, crate::signal::SIGPIPE);
+        }
+    });
 }
 
 /// SYS_WRITE: write `len` bytes from `buf` to `fd`. Blocks while a pipe is full.
@@ -439,6 +489,26 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
                 }
             }
             written as u64
+        }
+        FileDescriptor::Socket(sock) => {
+            let Some(id) = sock.connection() else { return ERR };
+            let mut written = 0;
+            while written < bytes.len() {
+                let step = block_until(|| match crate::net::tcp::send(id, &bytes[written..]) {
+                    crate::net::tcp::IoResult::Done(n) => Some(Ok(n)),
+                    crate::net::tcp::IoResult::WouldBlock => None,
+                    _ => Some(Err(())),
+                });
+                match step {
+                    Some(Ok(n)) => written += n,
+                    Some(Err(())) => {
+                        if written == 0 { raise_sigpipe(); }
+                        break;
+                    }
+                    None => break, // EINTR
+                }
+            }
+            if written > 0 { written as u64 } else { ERR }
         }
         FileDescriptor::File(file) => {
             let mut f = file.lock();
@@ -543,6 +613,87 @@ fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
             }
         }
         _ => ERR,
+    }
+}
+
+// =============================================================================
+// Sockets
+// =============================================================================
+
+fn get_socket(fd: u64) -> Option<alloc::sync::Arc<crate::net::socket::Socket>> {
+    match get_fd(fd) {
+        Some(FileDescriptor::Socket(s)) => Some(s),
+        _ => None,
+    }
+}
+
+/// SYS_SOCKET: only AF_INET (2) + SOCK_STREAM (1), i.e. TCP
+fn sys_socket(domain: u64, kind: u64) -> u64 {
+    if domain != 2 || kind & 0xF != 1 { return ERR; }
+    install_fd(FileDescriptor::Socket(alloc::sync::Arc::new(crate::net::socket::Socket::new())))
+}
+
+/// SYS_BIND: choose the local port
+fn sys_bind(fd: u64, addr_ptr: u64, len: u64) -> u64 {
+    let Some(sock) = get_socket(fd) else { return ERR };
+    let Some((_, port)) = user_bytes(addr_ptr, core::cmp::min(len, 16)).and_then(crate::net::socket::parse_sockaddr) else { return ERR };
+    let mut state = sock.state.lock();
+    match *state {
+        crate::net::socket::SockState::Unbound { .. } => {
+            *state = crate::net::socket::SockState::Unbound { port };
+            0
+        }
+        _ => ERR,
+    }
+}
+
+/// SYS_LISTEN: accept connections on the bound port
+fn sys_listen(fd: u64, backlog: u64) -> u64 {
+    let Some(sock) = get_socket(fd) else { return ERR };
+    let mut state = sock.state.lock();
+    match *state {
+        crate::net::socket::SockState::Unbound { port } if port != 0 => {
+            if !crate::net::tcp::listen(port, core::cmp::min(backlog, 64) as usize) { return ERR; } // EADDRINUSE
+            *state = crate::net::socket::SockState::Listening(port);
+            0
+        }
+        _ => ERR,
+    }
+}
+
+/// SYS_ACCEPT: wait for a connection; returns a new socket fd and fills in the
+/// peer address if addr is not NULL
+fn sys_accept(fd: u64, addr_ptr: u64, len_ptr: u64) -> u64 {
+    let Some(sock) = get_socket(fd) else { return ERR };
+    let port = match *sock.state.lock() {
+        crate::net::socket::SockState::Listening(port) => port,
+        _ => return ERR,
+    };
+    let Some((id, ip, peer_port)) = block_until(|| crate::net::tcp::accept(port)) else { return ERR };
+    let conn = crate::net::socket::Socket::new();
+    *conn.state.lock() = crate::net::socket::SockState::Connected(id);
+    let new_fd = install_fd(FileDescriptor::Socket(alloc::sync::Arc::new(conn)));
+    if addr_ptr != 0 {
+        let encoded = crate::net::socket::encode_sockaddr(ip, peer_port);
+        if let Some(out) = user_bytes_mut(addr_ptr, 16) { out.copy_from_slice(&encoded); }
+        if let Some(out) = user_bytes_mut(len_ptr, 4) { out.copy_from_slice(&16u32.to_le_bytes()); }
+    }
+    new_fd
+}
+
+/// SYS_CONNECT: open a connection; blocks until it is established or fails
+fn sys_connect(fd: u64, addr_ptr: u64, len: u64) -> u64 {
+    let Some(sock) = get_socket(fd) else { return ERR };
+    let Some((ip, port)) = user_bytes(addr_ptr, core::cmp::min(len, 16)).and_then(crate::net::socket::parse_sockaddr) else { return ERR };
+    let local_port = match *sock.state.lock() {
+        crate::net::socket::SockState::Unbound { port } => port,
+        _ => return ERR, // EISCONN
+    };
+    let id = crate::net::tcp::connect(ip, port, local_port);
+    *sock.state.lock() = crate::net::socket::SockState::Connected(id);
+    match block_until(|| crate::net::tcp::connect_status(id)) {
+        Some(true) => 0,
+        _ => ERR, // ECONNREFUSED / ETIMEDOUT / EINTR
     }
 }
 

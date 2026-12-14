@@ -127,70 +127,79 @@ pub fn init() {
 pub fn handle_interrupt() {
     let io_base = unsafe { IO_BASE };
     if io_base == 0 { return; }
-    
+
     let mut isr_port: Port<u16> = Port::new(io_base + 0x3E);
     let status = unsafe { isr_port.read() };
-    
-    // Check if it's a Receive OK (ROK) interrupt
-    if status & 0x01 != 0 {
+    // Acknowledge everything we saw (ROK, TOK, errors, RX overflow)
+    unsafe { isr_port.write(status) };
+
+    // Receive OK (or overflow: drain what is there)
+    if status & (0x01 | 0x10) != 0 {
         receive_packets();
-        // Clear the ROK bit by writing it back
-        unsafe { isr_port.write(0x01) };
-    }
-    
-    // Check Transmit OK (TOK)
-    if status & 0x04 != 0 {
-        crate::serial_println!("RTL8139: Transmitted Packet! (ISR: {:#x})", status);
-        // Clear TOK bit
-        unsafe { isr_port.write(0x04) };
     }
 }
 
-static mut TX_BUFFER_PHYS: u64 = 0;
-static mut TX_BUFFER_VIRT: u64 = 0;
-static mut TX_DESC_INDEX: u8 = 0;
+/// Transmit state: the card has 4 descriptors that are used in turn; each gets
+/// its own 2 KiB DMA buffer so a packet is never overwritten while in flight.
+struct Tx {
+    buffers_phys: u64,
+    next: usize,
+    used: [bool; 4],
+}
+
+static TX: spin::Mutex<Tx> = spin::Mutex::new(Tx { buffers_phys: 0, next: 0, used: [false; 4] });
 
 static mut RX_BUFFER_PHYS: u64 = 0;
 static mut RX_BUFFER_VIRT: u64 = 0;
 static mut CAPR: u16 = 0;
 
+const TX_BUFFER_SIZE: u64 = 2048;
+
 pub fn setup_tx_buffer() {
-    // Allocate 1 frame for TX (4KB)
-    use x86_64::structures::paging::FrameAllocator;
+    // 4 descriptors x 2 KiB = 2 contiguous frames (identity mapped: virt = phys)
     let mut allocator = crate::memory::GLOBAL_FRAME_ALLOCATOR.lock();
     let alloc_ref = allocator.as_mut().expect("No Frame Allocator");
-    let frame = alloc_ref.allocate_frame().unwrap();
-    
-    unsafe {
-        TX_BUFFER_PHYS = frame.start_address().as_u64();
-        // Since we identity map the first few MBs, virtual = physical
-        TX_BUFFER_VIRT = TX_BUFFER_PHYS; 
-    }
-    crate::serial_println!("RTL8139: TX Buffer Physical Address = {:#x}", unsafe { TX_BUFFER_PHYS });
+    let frame = alloc_ref.allocate_contiguous(2).expect("No frames for TX buffers");
+    TX.lock().buffers_phys = frame.start_address().as_u64();
+    crate::serial_println!("RTL8139: TX Buffers at {:#x}", frame.start_address().as_u64());
 }
 
+/// Send one Ethernet frame (at most 1514 bytes; padded to the 60-byte minimum).
+/// Safe to call from any CPU and from interrupt context.
 pub fn send_packet(data: &[u8]) {
     let io_base = unsafe { IO_BASE };
-    if io_base == 0 { return; }
-    
-    unsafe {
-        let dest = core::slice::from_raw_parts_mut(TX_BUFFER_VIRT as *mut u8, data.len());
-        dest.copy_from_slice(data);
-        
-        // Find which descriptor to use (0 to 3)
-        let desc = TX_DESC_INDEX;
-        TX_DESC_INDEX = (TX_DESC_INDEX + 1) % 4;
-        
-        // Write physical address to TSAD
-        let mut tsad_port: Port<u32> = Port::new(io_base + 0x20 + (desc as u16 * 4));
-        tsad_port.write(TX_BUFFER_PHYS as u32);
-        
-        // Write length to TSD to trigger transmission
+    if io_base == 0 || data.len() > 1514 { return; }
+
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut tx = TX.lock();
+        if tx.buffers_phys == 0 { return; }
+        let desc = tx.next;
+        tx.next = (desc + 1) % 4;
+
         let mut tsd_port: Port<u32> = Port::new(io_base + 0x10 + (desc as u16 * 4));
-        tsd_port.write(data.len() as u32);
-        
-        crate::serial_println!("RTL8139: Sending packet of {} bytes via Descriptor {}", data.len(), desc);
-    }
+        // Wait until the card has finished with this descriptor (OWN bit 13)
+        if tx.used[desc] {
+            let mut spins = 0;
+            while unsafe { tsd_port.read() } & (1 << 13) == 0 && spins < 1_000_000 {
+                core::hint::spin_loop();
+                spins += 1;
+            }
+        }
+        tx.used[desc] = true;
+
+        let buf_phys = tx.buffers_phys + desc as u64 * TX_BUFFER_SIZE;
+        let len = core::cmp::max(data.len(), 60);
+        unsafe {
+            let dest = core::slice::from_raw_parts_mut(buf_phys as *mut u8, len);
+            dest[..data.len()].copy_from_slice(data);
+            dest[data.len()..].fill(0);
+
+            let mut tsad_port: Port<u32> = Port::new(io_base + 0x20 + (desc as u16 * 4));
+            tsad_port.write(buf_phys as u32);
+            // Writing the length (OWN = 0) starts the transmission
+            tsd_port.write(len as u32);
+        }
+    });
 }
 
 fn receive_packets() {
@@ -211,10 +220,8 @@ fn receive_packets() {
             if status & 0x01 != 0 {
                 // Packet is OK (ROK)
                 // The actual payload is length - 4 (minus CRC)
-                let packet_len = length as usize - 4;
+                let packet_len = (length as usize).saturating_sub(4);
                 let packet_data = core::slice::from_raw_parts(rx_ptr.add(4), packet_len);
-                
-                crate::serial_println!("RTL8139: Received packet of {} bytes!", packet_len);
                 
                 // Pass packet_data to Ethernet Layer
                 crate::net::ethernet::handle_packet(packet_data);

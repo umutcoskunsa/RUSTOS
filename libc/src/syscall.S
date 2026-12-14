@@ -105,6 +105,13 @@ SIMPLE_SYSCALL getpgid, 121       ; int getpgid(int pid)
 SIMPLE_SYSCALL __sigaction, 13    ; long __sigaction(int sig, handler, restorer)
 SIMPLE_SYSCALL getcpu, 309        ; int getcpu(unsigned *cpu, unsigned *node)
 
+; Sockets (custom numbers, see kernel syscall/mod.rs)
+SIMPLE_SYSCALL socket, 410        ; int socket(int domain, int type, int protocol)
+SIMPLE_SYSCALL connect, 411       ; int connect(int fd, const struct sockaddr *, socklen_t)
+SIMPLE_SYSCALL bind, 412          ; int bind(int fd, const struct sockaddr *, socklen_t)
+SIMPLE_SYSCALL listen, 413        ; int listen(int fd, int backlog)
+SIMPLE_SYSCALL accept, 414        ; int accept(int fd, struct sockaddr *, socklen_t *)
+
 ; void __restore_rt(void) — signal handlers return here; restores the
 ; interrupted context. Never returns.
 global __restore_rt

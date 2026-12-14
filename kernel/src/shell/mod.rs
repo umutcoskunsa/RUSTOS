@@ -99,6 +99,11 @@ fn handle_command(cmd: &str) {
             run_foreground("sh.elf", &["sh"]);
         }
         "free" => cmd_free(),
+        "netstat" => {
+            for line in crate::net::tcp::connections() {
+                crate::println!("{}", line);
+            }
+        }
         "stress" => {
             let count = parts.get(2).and_then(|n| n.parse::<usize>().ok());
             match (parts.get(1), count) {
@@ -285,6 +290,7 @@ fn cmd_help() {
     crate::println!("  whoami          - Print current user identity");
     crate::println!("  frag [path]     - Check filesystem fragmentation");
     crate::println!("  nettest         - Send a UDP packet to 10.0.2.2:8080");
+    crate::println!("  netstat         - List TCP connections and listening ports");
     crate::println!("  gfxtest         - Paint a test gradient on the framebuffer");
 }
 

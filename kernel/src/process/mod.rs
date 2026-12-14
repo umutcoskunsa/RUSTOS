@@ -576,6 +576,7 @@ pub extern "C" fn process_schedule(old_rsp: u64) -> u64 {
     if crate::apic::local_id() == 0 {
         crate::interrupts::TICK_COUNT.fetch_add(1, Ordering::Relaxed);
         crate::console::pump();
+        crate::net::tick();
     }
     schedule(old_rsp)
 }

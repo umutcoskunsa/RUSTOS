@@ -17,6 +17,8 @@ pub enum FileDescriptor {
     File(Arc<Mutex<FileState>>),
     /// Opened read-only: streamed from disk on demand.
     ReadOnly(Arc<Mutex<ReadHandle>>),
+    /// A TCP socket
+    Socket(Arc<crate::net::socket::Socket>),
 }
 
 pub struct FileState {
