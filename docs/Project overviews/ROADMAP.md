@@ -55,8 +55,7 @@ Focus: Making the OS usable for real applications.
 - [x] Signals & Termination: `SYS_KILL`, `SYS_EXIT`, and `#GP` fault recovery avoiding kernel panics.
 
 ## Phase 8: Beyond
-- [x] Network Stack: RTL8139 driver, ARP, IPv4, UDP.
-- [ ] TCP (not implemented yet — see Phase 11).
+- [x] Network Stack: RTL8139 driver, ARP, IPv4, UDP (TCP added in Phase 14).
 - [x] Graphics Engine: VESA/VBE framebuffer, pixel drawing, 8×8 bitmap font, fill_rect, clear.
 - [x] ext2 Filesystem: A real Linux-compatible filesystem.
 - [x] Advanced Memory Management: User-space dynamic memory mapping (`mmap` / `sbrk`).
@@ -84,12 +83,17 @@ Focus: Removing the shortcuts that would break as the system grows.
 - [x] Ring 3 init + shell (`sh` with pipes, redirection, background jobs) and `ls`, `cat`, `echo`, `wc`.
 - [x] Headless test suite: `make test` boots QEMU and drives the shells over serial.
 
-## Phase 11: Next (📍 WE ARE HERE)
-- [ ] TCP on top of the existing IPv4 stack.
-- [ ] Copy-on-write `fork` and demand paging (lazy stacks, file-backed `mmap`).
-- [ ] Signals beyond SIGKILL (handlers, Ctrl-C to the foreground job).
-- [ ] Run processes on the Application Processors (start their LAPIC timers).
-- [ ] Commit the doomgeneric port sources (`doomgeneric/`, `Makefile.mynewos`) so DOOM builds from a clean clone.
+## Phases 11–14 (Completed — see Phase11-14_Report.md)
+- [x] Phase 11: Demand paging (lazy stack/heap/mmap), copy-on-write `fork`, file-backed `mmap`, `munmap`.
+- [x] Phase 12: Signals (handlers, default actions, SIGSTOP/SIGCONT, SIGCHLD, SIGPIPE, EINTR), Ctrl-C/Ctrl-Z, process groups and shell job control.
+- [x] Phase 13: Processes run on every CPU; FPU/SSE state saved across context switches; interrupt-safe locking.
+- [x] Phase 14: TCP (active/passive open, flow control, retransmission, graceful close) with a socket API; ARP cache, IPv4 input, loopback.
+
+## Next (📍 WE ARE HERE)
+- [ ] Commit the doomgeneric port sources (`doomgeneric/`, `Makefile.mynewos`) and re-test DOOM.
+- [ ] `select`/`poll` and non-blocking file descriptors.
+- [ ] UDP sockets and a DNS resolver.
+- [ ] Write-through file I/O (no whole-file buffering) and a page cache.
 
 ---
 *Reference: This roadmap is heavily inspired by modern Rust bare-metal development patterns, like those found in [Phil Opp's Writing an OS in Rust](https://os.phil-opp.com/).*
