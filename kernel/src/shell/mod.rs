@@ -381,8 +381,8 @@ fn run_foreground(filename: &str, args: &[&str]) {
 fn cmd_ps() {
     x86_64::instructions::interrupts::without_interrupts(|| {
         let table = crate::process::PROCESS_TABLE.lock();
-        crate::println!("PID  | PPID | UID  | NAME           | STATE      | CR3");
-        crate::println!("-----|------|------|----------------|------------|-----------");
+        crate::println!("PID  | PPID | UID  | NAME           | STATE      | CPU | CR3");
+        crate::println!("-----|------|------|----------------|------------|-----|-----------");
         for p in table.iter() {
             let state_str = match p.state {
                 crate::process::ProcessState::Ready      => "Ready",
@@ -391,8 +391,8 @@ fn cmd_ps() {
                 crate::process::ProcessState::Stopped(_) => "Stopped",
                 crate::process::ProcessState::Zombie(_)  => "Zombie",
             };
-            crate::println!("{:<4} | {:<4} | {:<4} | {:<14} | {:<10} | {:#x}",
-                p.pid, p.ppid, p.uid, p.name, state_str, p.cr3);
+            crate::println!("{:<4} | {:<4} | {:<4} | {:<14} | {:<10} | {:<3} | {:#x}",
+                p.pid, p.ppid, p.uid, p.name, state_str, p.cpu, p.cr3);
         }
     });
 }

@@ -30,6 +30,8 @@ int     setpgid(int pid, int pgid);
 int     getpgid(int pid);
 int     tcsetpgrp(int fd, int pgid);
 int     tcgetpgrp(int fd);
+/* CPU currently running the caller (node is always 0) */
+int     getcpu(unsigned *cpu, unsigned *node);
 void    _exit(int status) __attribute__((noreturn));
 
 /* MYNEWOS specific */

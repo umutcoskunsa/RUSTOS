@@ -29,15 +29,20 @@ pub extern "C" fn ap_entry() -> ! {
     // Initialize SYSCALL/SYSRET for this core
     crate::syscall::init();
 
+    // User programs use SSE: enable it on this core too
+    crate::enable_sse();
+
     // Signal BSP that this core is ready
     AP_READY_FLAG.store(true, Ordering::SeqCst);
 
-    // Enable Local APIC timer on this AP
+    // Start this core's Local APIC timer: its ticks run the scheduler here
+    crate::apic::enable_local();
     crate::apic::end_of_interrupt(); // Clear any pending interrupt
 
     x86_64::instructions::interrupts::enable();
 
-    // Each AP runs the scheduler loop
+    // Idle loop: this is the core's "kernel console" context in schedule(); the
+    // timer switches to Ready processes and comes back here when there are none
     loop {
         x86_64::instructions::interrupts::enable_and_hlt();
     }

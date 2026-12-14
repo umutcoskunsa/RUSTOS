@@ -8,7 +8,7 @@ QEMU_FLAGS=-fda $(BUILD_DIR)/main_floppy.img -hda $(BUILD_DIR)/disk.img -hdb $(B
 
 # User-space programs bundled onto the FAT32 disk
 USER_RS=hello loop parent child
-USER_C=hello_c iotest keytest init sh ls cat echo wc spin waittest forktest crash memtest sigtest
+USER_C=hello_c iotest keytest init sh ls cat echo wc spin waittest forktest crash memtest sigtest smptest
 USER_ELFS=$(addprefix $(BUILD_DIR)/,$(addsuffix .elf,$(USER_RS) $(USER_C)))
 
 # DOOM is optional: it is only built when the doomgeneric port sources are present

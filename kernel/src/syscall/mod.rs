@@ -45,6 +45,7 @@ pub const SYS_SETGID:      u64 = 106;
 pub const SYS_SETPGID:     u64 = 109;
 pub const SYS_GETPPID:     u64 = 110;
 pub const SYS_GETPGID:     u64 = 121;
+pub const SYS_GETCPU:      u64 = 309; // (*cpu, *node)
 pub const SYS_SPAWN:       u64 = 400; // Custom: (path_ptr, path_len)
 pub const SYS_LISTDIR:     u64 = 401; // Custom: (path, buf, len) -> '\n'-separated names
 pub const SYS_FRAMES:      u64 = 402; // Custom: physical frames in use (for tests)
@@ -187,6 +188,7 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
         SYS_RT_SIGRETURN => crate::signal::sigreturn(frame),
         SYS_SETPGID     => sys_setpgid(arg1, arg2),
         SYS_GETPGID     => sys_getpgid(arg1),
+        SYS_GETCPU      => sys_getcpu(arg1, arg2),
         SYS_TCSETPGRP   => { crate::console::set_foreground(arg1 as usize); 0 }
         SYS_TCGETPGRP   => crate::console::foreground() as u64,
         SYS_RENAME      => sys_rename(arg1, arg2, arg3),
@@ -656,6 +658,20 @@ fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
             None => ERR,
         }
     })
+}
+
+/// SYS_GETCPU: (*cpu, *node) - the CPU (LAPIC id) running the caller; node is 0
+fn sys_getcpu(cpu_ptr: u64, node_ptr: u64) -> u64 {
+    let cpu = crate::apic::local_id();
+    for (ptr, value) in [(cpu_ptr, cpu), (node_ptr, 0)] {
+        if ptr != 0 {
+            match user_bytes_mut(ptr, 4) {
+                Some(out) => out.copy_from_slice(&value.to_le_bytes()),
+                None => return ERR,
+            }
+        }
+    }
+    0
 }
 
 /// SYS_GETPGID: (pid), 0 = caller

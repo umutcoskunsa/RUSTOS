@@ -189,93 +189,136 @@ fn resolve(path: &str) -> (Arc<dyn FileSystem>, String, Creds) {
     (fs, rel, creds)
 }
 
+/// Run a filesystem operation under the VFS lock with interrupts off. Drivers
+/// update their on-disk metadata in several steps, so operations from different
+/// CPUs must not interleave; interrupts stay off so a lock holder is never
+/// preempted by a process that needs the same lock on this CPU.
+fn fs_op<R>(f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = FS_LOCK.lock();
+        f()
+    })
+}
+
+static FS_LOCK: Mutex<()> = Mutex::new(());
+
 // --- Public VFS API (paths are relative to the caller's cwd, checked with its creds) ---
 
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let (fs, rel, c) = resolve(path);
-    fs.read_file(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.read_file(&rel, c.uid, c.gid)
+    })
 }
 
 /// Open a file for streaming reads.
 pub fn open_read(path: &str) -> Option<Arc<dyn OpenFile>> {
-    let (fs, rel, c) = resolve(path);
-    if let Some(file) = fs.clone().open_read(&rel, c.uid, c.gid) {
-        return Some(file);
-    }
-    let data = fs.read_file(&rel, c.uid, c.gid)?;
-    Some(mem_file(data))
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        if let Some(file) = fs.clone().open_read(&rel, c.uid, c.gid) {
+            return Some(file);
+        }
+        let data = fs.read_file(&rel, c.uid, c.gid)?;
+        Some(mem_file(data))
+    })
 }
 
 /// An in-memory file (e.g. a snapshot of a file open for writing, for mmap).
 pub fn mem_file(data: Vec<u8>) -> Arc<dyn OpenFile> {
-    Arc::new(MemFile(data))
+    fs_op(|| {
+        Arc::new(MemFile(data))
+    })
 }
 
 pub fn write_file(path: &str, data: &[u8]) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.write_file(&rel, data, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.write_file(&rel, data, c.uid, c.gid)
+    })
 }
 
 /// Write an absolute path with explicit credentials (used when flushing open
 /// files, which may happen outside the owning process's context).
 pub fn write_file_as(abs_path: &str, data: &[u8], creds: Creds) -> bool {
-    let (fs, rel) = route(abs_path);
-    fs.write_file(&rel, data, creds.uid, creds.gid)
+    fs_op(|| {
+        let (fs, rel) = route(abs_path);
+        fs.write_file(&rel, data, creds.uid, creds.gid)
+    })
 }
 
 pub fn delete_file(path: &str) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.delete_file(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.delete_file(&rel, c.uid, c.gid)
+    })
 }
 
 pub fn rename_file(old_path: &str, new_path: &str) -> bool {
-    let (creds, cwd) = current_context();
-    let (fs, old_rel) = route(&normalize(&cwd, old_path));
-    let (new_fs, new_rel) = route(&normalize(&cwd, new_path));
-    if !Arc::ptr_eq(&fs, &new_fs) {
-        return false; // no cross-filesystem renames
-    }
-    fs.rename_file(&old_rel, &new_rel, creds.uid, creds.gid)
+    fs_op(|| {
+        let (creds, cwd) = current_context();
+        let (fs, old_rel) = route(&normalize(&cwd, old_path));
+        let (new_fs, new_rel) = route(&normalize(&cwd, new_path));
+        if !Arc::ptr_eq(&fs, &new_fs) {
+            return false; // no cross-filesystem renames
+        }
+        fs.rename_file(&old_rel, &new_rel, creds.uid, creds.gid)
+    })
 }
 
 pub fn list_dir(path: &str) -> Vec<String> {
-    let (fs, rel, c) = resolve(path);
-    fs.list_dir(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.list_dir(&rel, c.uid, c.gid)
+    })
 }
 
 pub fn is_dir(path: &str) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.is_dir(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.is_dir(&rel, c.uid, c.gid)
+    })
 }
 
 pub fn can_write(path: &str) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.can_write(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.can_write(&rel, c.uid, c.gid)
+    })
 }
 
 pub fn create_dir(path: &str) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.create_dir(&rel, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.create_dir(&rel, c.uid, c.gid)
+    })
 }
 
 pub fn create_symlink(path: &str, target: &str) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.create_symlink(&rel, target, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.create_symlink(&rel, target, c.uid, c.gid)
+    })
 }
 
 pub fn chmod(path: &str, mode: u16) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.chmod(&rel, mode, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.chmod(&rel, mode, c.uid, c.gid)
+    })
 }
 
 pub fn chown(path: &str, new_uid: u16, new_gid: u16) -> bool {
-    let (fs, rel, c) = resolve(path);
-    fs.chown(&rel, new_uid, new_gid, c.uid, c.gid)
+    fs_op(|| {
+        let (fs, rel, c) = resolve(path);
+        fs.chown(&rel, new_uid, new_gid, c.uid, c.gid)
+    })
 }
 
 pub fn analyze_fragmentation(path: &str) -> String {
-    let (fs, _, _) = resolve(path);
-    fs.analyze_fragmentation()
+    fs_op(|| {
+        let (fs, _, _) = resolve(path);
+        fs.analyze_fragmentation()
+    })
 }
 
 pub fn list_root() -> Vec<String> {

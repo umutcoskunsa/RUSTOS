@@ -57,6 +57,7 @@ DEFAULT_SUITE = [
     ("forktest", r"FORKTEST: PASS", 30),
     ("memtest", r"MEMTEST: PASS", 60),
     ("sigtest", r"SIGTEST: PASS", 60),
+    ("smptest", r"SMPTEST: PASS", 60),
     # Job control: Ctrl-C reaches a foreground job that never makes syscalls
     ("spin", r"spin: running", 10),
     ("^C", r"\n/\$ $", 10),
@@ -90,6 +91,8 @@ DEFAULT_SUITE = [
     ("stress forktest.elf 5", r"STRESS: 5 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
     ("stress crash.elf 5", r"STRESS: 5 runs, frames before=(\d+) after=\1 \(no leak\)", 60),
     ("stress memtest.elf 3", r"STRESS: 3 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
+    ("stress sigtest.elf 3", r"STRESS: 3 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
+    ("stress smptest.elf 2", r"STRESS: 2 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
     ("ps", r"PID  \| PPID", 10),
     # Credentials are per process and inherited: a non-root shell cannot
     # overwrite root's 0644 file on ext2

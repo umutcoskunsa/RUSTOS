@@ -68,6 +68,33 @@ pub struct SyscallFrame {
     pub user_rsp: u64,
 }
 
+/// FPU/SSE register state (FXSAVE format). The kernel is built soft-float and
+/// never touches these registers, so the live state always belongs to the last
+/// process that ran on the CPU; schedule() saves and restores it on switches.
+#[repr(C, align(16))]
+#[derive(Clone)]
+pub struct FpuState(pub [u8; 512]);
+
+impl FpuState {
+    /// The state after FNINIT with default SSE control: all exceptions masked.
+    pub fn initial() -> Self {
+        let mut s = FpuState([0; 512]);
+        s.0[0..2].copy_from_slice(&0x037Fu16.to_le_bytes());   // FCW
+        s.0[24..28].copy_from_slice(&0x1F80u32.to_le_bytes()); // MXCSR
+        s
+    }
+
+    /// Capture this CPU's live FPU/SSE registers.
+    pub fn save(&mut self) {
+        unsafe { core::arch::asm!("fxsave64 [{}]", in(reg) self.0.as_mut_ptr()); }
+    }
+
+    /// Load this state into the CPU's FPU/SSE registers.
+    pub fn restore(&self) {
+        unsafe { core::arch::asm!("fxrstor64 [{}]", in(reg) self.0.as_ptr()); }
+    }
+}
+
 /// A lazily populated region of user memory created by mmap. Pages are filled on
 /// first touch: zeroed (Anon) or read from the file (File, private copy).
 #[derive(Clone)]
@@ -110,6 +137,10 @@ pub struct Process {
     pub handlers:     [u64; 32],
     /// User code that calls rt_sigreturn when a handler returns
     pub restorer:     u64,
+    /// Saved FPU/SSE registers while the process is not running
+    pub fpu:          Box<FpuState>,
+    /// CPU (LAPIC id) the process last ran on
+    pub cpu:          u32,
     /// A stop has been reported to the parent by waitpid(WUNTRACED)
     pub stop_reported: bool,
     /// True while some CPU may still be executing on this process's kernel stack.
@@ -301,6 +332,8 @@ pub fn spawn(elf: &[u8], name: &str, argv: &[String], ctx: SpawnContext) -> Resu
         blocked: 0,
         handlers: [crate::signal::SIG_DFL; 32],
         restorer: 0,
+        fpu: Box::new(FpuState::initial()),
+        cpu: 0,
         stop_reported: false,
         on_cpu: false,
     };
@@ -344,11 +377,15 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
     regs.r12 = frame.r12; regs.r13 = frame.r13; regs.r14 = frame.r14; regs.r15 = frame.r15;
     let (kernel_stack, kernel_rsp) = new_kernel_stack(regs);
 
+    // The child starts with the parent's FPU/SSE registers (live on this CPU)
+    let mut fpu = Box::new(FpuState::initial());
+    fpu.save();
+
     let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
     let child = Process {
         pid, ppid: me, name, state: ProcessState::Ready, cr3, kernel_stack, kernel_rsp,
         fd_table, heap_end, mmap_end, vmas, uid, gid, cwd,
-        pgid, pending: 0, blocked, handlers, restorer, stop_reported: false,
+        pgid, pending: 0, blocked, handlers, restorer, fpu, cpu: 0, stop_reported: false,
         on_cpu: false,
     };
     // If the parent was killed meanwhile, the child must not be left behind
@@ -394,6 +431,7 @@ pub fn exec_current(frame: &mut SyscallFrame, elf: &[u8], name: &str, argv: &[St
     // Switch to the new address space, then release the old one
     unsafe { write_cr3(image.cr3); }
     vm::free_address_space(old_cr3);
+    FpuState::initial().restore(); // the new program starts with clean FPU/SSE state
 
     *frame = SyscallFrame { rcx: image.entry, r11: 0x202, user_rsp: image.rsp, ..Default::default() };
     crate::serial_println!("PROCESS: PID {} exec'd {} (entry={:#x})", me, name, image.entry);
@@ -612,14 +650,26 @@ fn schedule(old_rsp: u64) -> u64 {
         p.state == ProcessState::Ready && (!p.on_cpu || p.pid == current_pid)
     });
 
+    // Leaving the current process: keep its FPU/SSE registers
+    let switching = next.map_or(true, |i| table[i].pid != current_pid);
+    if switching {
+        if let Some(ci) = current_idx {
+            table[ci].fpu.save();
+        }
+    }
+
     match next {
         Some(i) => {
             let p = &mut table[i];
             if p.pid != current_pid && current_pid != 0 {
                 per_cpu.left_pid = current_pid;
             }
+            if switching {
+                p.fpu.restore();
+            }
             p.state = ProcessState::Running;
             p.on_cpu = true;
+            p.cpu = crate::apic::local_id();
             per_cpu.current_pid = p.pid;
 
             // Future interrupts and syscalls from Ring 3 use this process's kernel stack

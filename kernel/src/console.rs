@@ -64,21 +64,24 @@ fn poll(blocking: bool) -> Option<char> {
     }
 
     // --- 2. Check PS/2 Keyboard Scancode Queue ---
-    let queue = crate::task::keyboard::SCANCODE_QUEUE.try_get().ok()?;
-    let mut kb = if blocking { KB.lock() } else { KB.try_lock()? };
-    let scancode = queue.pop()?;
-    if let Ok(Some(event)) = kb.add_byte(scancode) {
-        if let Some(key) = kb.process_keyevent(event) {
-            match key {
-                DecodedKey::Unicode(c) => return Some(c),
-                // Map Delete and Backspace raw keys to \x08
-                DecodedKey::RawKey(pc_keyboard::KeyCode::Backspace) => return Some('\x08'),
-                DecodedKey::RawKey(pc_keyboard::KeyCode::Delete)    => return Some('\x08'),
-                DecodedKey::RawKey(_) => {}
+    // Interrupts off while the decoder is locked: the timer pump also uses it
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let queue = crate::task::keyboard::SCANCODE_QUEUE.try_get().ok()?;
+        let mut kb = if blocking { KB.lock() } else { KB.try_lock()? };
+        let scancode = queue.pop()?;
+        if let Ok(Some(event)) = kb.add_byte(scancode) {
+            if let Some(key) = kb.process_keyevent(event) {
+                match key {
+                    DecodedKey::Unicode(c) => return Some(c),
+                    // Map Delete and Backspace raw keys to \x08
+                    DecodedKey::RawKey(pc_keyboard::KeyCode::Backspace) => return Some('\x08'),
+                    DecodedKey::RawKey(pc_keyboard::KeyCode::Delete)    => return Some('\x08'),
+                    DecodedKey::RawKey(_) => {}
+                }
             }
         }
-    }
-    None
+        None
+    })
 }
 
 /// Ctrl-C / Ctrl-Z / Ctrl-\ send a signal to the foreground process group.

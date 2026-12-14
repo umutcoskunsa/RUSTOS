@@ -103,6 +103,7 @@ SIMPLE_SYSCALL kill, 62           ; int kill(int pid, int sig)
 SIMPLE_SYSCALL setpgid, 109       ; int setpgid(int pid, int pgid)
 SIMPLE_SYSCALL getpgid, 121       ; int getpgid(int pid)
 SIMPLE_SYSCALL __sigaction, 13    ; long __sigaction(int sig, handler, restorer)
+SIMPLE_SYSCALL getcpu, 309        ; int getcpu(unsigned *cpu, unsigned *node)
 
 ; void __restore_rt(void) — signal handlers return here; restores the
 ; interrupted context. Never returns.

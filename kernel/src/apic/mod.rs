@@ -24,6 +24,24 @@ pub fn local_id() -> u32 {
     }
 }
 
+/// Enable this CPU's Local APIC and start its periodic timer (vector 32).
+/// Every CPU has its own LAPIC at the same MMIO address, so the boot CPU and
+/// each Application Processor call this for themselves.
+pub fn enable_local() {
+    let base = LAPIC_BASE.load(Ordering::Relaxed) as u64;
+    if base == 0 { return; }
+    unsafe {
+        // Enable Local APIC by setting SVR (Spurious Vector Register) bit 8
+        ((base + 0xF0) as *mut u32).write_volatile(0xFF | (1 << 8));
+        // Divide Configuration Register (0x3E0) - Divide by 16
+        ((base + 0x3E0) as *mut u32).write_volatile(0x3);
+        // LVT Timer Register (0x320) - Periodic mode (Bit 17) + IDT Vector (Timer is Vector 32)
+        ((base + 0x320) as *mut u32).write_volatile(32 | (1 << 17));
+        // Initial Count Register (0x380)
+        ((base + 0x380) as *mut u32).write_volatile(0x100000);
+    }
+}
+
 pub fn init() {
     crate::serial_println!("APIC: Initializing ACPI and APIC...");
 
@@ -60,25 +78,8 @@ pub fn init() {
                 crate::memory::map_identity_region(apic_info.local_apic_address as u64, (apic_info.local_apic_address as u64) + 0x1000);
                 crate::serial_println!("APIC: Local APIC base mapped.");
 
-                // Enable Local APIC by setting SVR (Spurious Vector Register) bit 8
-                let svr_ptr = (apic_info.local_apic_address as u64 + 0xF0) as *mut u32;
-                svr_ptr.write_volatile(0xFF | (1 << 8));
-                crate::serial_println!("APIC: Local APIC enabled!");
-
-                // Configure APIC Timer
-                // Divide Configuration Register (0x3E0) - Divide by 16
-                let timer_div_ptr = (apic_info.local_apic_address as u64 + 0x3E0) as *mut u32;
-                timer_div_ptr.write_volatile(0x3);
-
-                // LVT Timer Register (0x320) - Periodic mode (Bit 17) + IDT Vector (Timer is Vector 32)
-                let timer_lvt_ptr = (apic_info.local_apic_address as u64 + 0x320) as *mut u32;
-                timer_lvt_ptr.write_volatile(32 | (1 << 17));
-
-                // Initial Count Register (0x380)
-                let timer_init_ptr = (apic_info.local_apic_address as u64 + 0x380) as *mut u32;
-                timer_init_ptr.write_volatile(0x100000); // Arbitrary tick value
-
-                crate::serial_println!("APIC: Local APIC Timer configured!");
+                enable_local();
+                crate::serial_println!("APIC: Local APIC enabled, timer configured!");
                 
                 if !apic_info.io_apics.is_empty() {
                     let ioapic_addr = apic_info.io_apics[0].address as u64;

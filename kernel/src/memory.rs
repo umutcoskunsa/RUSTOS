@@ -145,9 +145,18 @@ impl FrameDeallocator<Size4KiB> for BitmapFrameAllocator {
     }
 }
 
+/// Run `f` with the frame allocator locked and interrupts off. Page faults
+/// allocate frames with interrupts off, so the lock must never be held by code
+/// that a timer interrupt can preempt on the same CPU.
+fn frames<R>(f: impl FnOnce(&mut BitmapFrameAllocator) -> R) -> Option<R> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        GLOBAL_FRAME_ALLOCATOR.lock().as_mut().map(f)
+    })
+}
+
 /// Allocate one zeroed frame and return its physical address.
 pub fn alloc_zeroed_frame() -> Option<u64> {
-    let frame = GLOBAL_FRAME_ALLOCATOR.lock().as_mut()?.allocate_frame()?;
+    let frame = frames(|fa| fa.allocate_frame())??;
     let phys = frame.start_address().as_u64();
     unsafe { core::ptr::write_bytes(phys_to_virt(phys), 0, 4096); }
     Some(phys)
@@ -155,9 +164,7 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
 
 /// Return a frame obtained from `alloc_zeroed_frame` (or the global allocator).
 pub fn free_frame(phys: u64) {
-    if let Some(fa) = GLOBAL_FRAME_ALLOCATOR.lock().as_mut() {
-        unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
-    }
+    frames(|fa| unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))) });
 }
 
 fn frame_refs() -> &'static mut [u16; MAX_FRAMES] {
@@ -167,41 +174,39 @@ fn frame_refs() -> &'static mut [u16; MAX_FRAMES] {
 /// Allocate a zeroed frame for a user page, with one reference.
 pub fn alloc_user_frame() -> Option<u64> {
     let phys = alloc_zeroed_frame()?;
-    let _guard = GLOBAL_FRAME_ALLOCATOR.lock(); // serializes reference count updates
-    frame_refs()[(phys / 4096) as usize] = 1;
+    frames(|_| frame_refs()[(phys / 4096) as usize] = 1); // the lock serializes refcounts
     Some(phys)
 }
 
 /// Add a user mapping of `phys` (it is now shared copy-on-write).
 pub fn share_user_frame(phys: u64) {
-    let _guard = GLOBAL_FRAME_ALLOCATOR.lock();
-    let r = &mut frame_refs()[(phys / 4096) as usize];
-    *r = r.checked_add(1).expect("frame reference count overflow");
+    frames(|_| {
+        let r = &mut frame_refs()[(phys / 4096) as usize];
+        *r = r.checked_add(1).expect("frame reference count overflow");
+    });
 }
 
 /// Number of user mappings of `phys`.
 pub fn user_frame_refs(phys: u64) -> u16 {
-    let _guard = GLOBAL_FRAME_ALLOCATOR.lock();
-    frame_refs()[(phys / 4096) as usize]
+    frames(|_| frame_refs()[(phys / 4096) as usize]).unwrap_or(0)
 }
 
 /// Drop one user mapping of `phys`; the frame is freed with the last one.
 pub fn release_user_frame(phys: u64) {
-    let mut guard = GLOBAL_FRAME_ALLOCATOR.lock();
-    let r = &mut frame_refs()[(phys / 4096) as usize];
-    if *r > 1 {
-        *r -= 1;
-        return;
-    }
-    *r = 0;
-    if let Some(fa) = guard.as_mut() {
-        unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
-    }
+    frames(|fa| {
+        let r = &mut frame_refs()[(phys / 4096) as usize];
+        if *r > 1 {
+            *r -= 1;
+        } else {
+            *r = 0;
+            unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
+        }
+    });
 }
 
 /// Returns (used, total) physical frame counts.
 pub fn frame_stats() -> (usize, usize) {
-    GLOBAL_FRAME_ALLOCATOR.lock().as_ref().map(|fa| fa.stats()).unwrap_or((0, 0))
+    frames(|fa| fa.stats()).unwrap_or((0, 0))
 }
 
 /// Kernel pointer to a physical address (valid below PHYS_LIMIT via the identity map).
@@ -226,23 +231,25 @@ pub fn map_identity_region(start_phys: u64, end_phys: u64) {
     use x86_64::structures::paging::{Page, PhysFrame, Mapper, PageTableFlags};
     use x86_64::{VirtAddr, PhysAddr};
 
-    let mut mapper_guard = GLOBAL_MAPPER.lock();
-    let mut frame_alloc_guard = GLOBAL_FRAME_ALLOCATOR.lock();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut mapper_guard = GLOBAL_MAPPER.lock();
+        let mut frame_alloc_guard = GLOBAL_FRAME_ALLOCATOR.lock();
 
-    if let (Some(mapper), Some(frame_alloc)) = (mapper_guard.as_mut(), frame_alloc_guard.as_mut()) {
-        for addr in (start_phys..end_phys).step_by(4096) {
-            let page: Page<x86_64::structures::paging::Size4KiB> = Page::containing_address(VirtAddr::new(addr));
-            let frame = PhysFrame::containing_address(PhysAddr::new(addr));
-            let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
+        if let (Some(mapper), Some(frame_alloc)) = (mapper_guard.as_mut(), frame_alloc_guard.as_mut()) {
+            for addr in (start_phys..end_phys).step_by(4096) {
+                let page: Page<x86_64::structures::paging::Size4KiB> = Page::containing_address(VirtAddr::new(addr));
+                let frame = PhysFrame::containing_address(PhysAddr::new(addr));
+                let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
 
-            // map_to might return an error if already mapped, which is fine to ignore for identity
-            unsafe {
-                if let Ok(mapper_result) = mapper.map_to(page, frame, flags, frame_alloc) {
-                    mapper_result.flush();
+                // map_to might return an error if already mapped, which is fine to ignore for identity
+                unsafe {
+                    if let Ok(mapper_result) = mapper.map_to(page, frame, flags, frame_alloc) {
+                        mapper_result.flush();
+                    }
                 }
             }
+        } else {
+            crate::serial_println!("CRITICAL ERROR: Unable to identity map {:#X}. Mapper not initialized!", start_phys);
         }
-    } else {
-        crate::serial_println!("CRITICAL ERROR: Unable to identity map {:#X}. Mapper not initialized!", start_phys);
-    }
+    });
 }

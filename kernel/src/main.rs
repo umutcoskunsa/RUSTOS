@@ -44,6 +44,23 @@ unsafe extern "C" {
     static _bss_end: u8;
 }
 
+/// Enable the FPU and SSE for user programs on the calling CPU (each CPU has its
+/// own CR0/CR4). The kernel itself is built soft-float and never touches them.
+pub fn enable_sse() {
+    unsafe {
+        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+        let mut cr0 = Cr0::read();
+        cr0.remove(Cr0Flags::EMULATE_COPROCESSOR);
+        cr0.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        Cr0::write(cr0);
+
+        let mut cr4 = Cr4::read();
+        cr4.insert(Cr4Flags::OSFXSR);
+        cr4.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
+        Cr4::write(cr4);
+    }
+}
+
 /// Kernel entry point
 #[no_mangle]
 #[link_section = ".text.start"]
@@ -176,19 +193,7 @@ pub extern "C" fn kernel_main(mmap_ptr: u64, mmap_cnt: u64) -> ! {
     // Initialize SYSCALL/SYSRET mechanism
     syscall::init();
 
-    // Enable SSE and FPU support
-    unsafe {
-        use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
-        let mut cr0 = Cr0::read();
-        cr0.remove(Cr0Flags::EMULATE_COPROCESSOR);
-        cr0.insert(Cr0Flags::MONITOR_COPROCESSOR);
-        Cr0::write(cr0);
-
-        let mut cr4 = Cr4::read();
-        cr4.insert(Cr4Flags::OSFXSR);
-        cr4.insert(Cr4Flags::OSXMMEXCPT_ENABLE);
-        Cr4::write(cr4);
-    }
+    enable_sse();
 
     println!("It did not crash! Resumed execution!");
     println!("Starting Shell...");
