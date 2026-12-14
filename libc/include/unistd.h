@@ -37,5 +37,7 @@ int     spawn(const char *path);
 /* Write the entries of a directory (NULL or "" = cwd) to buf, one per line.
    Returns the number of bytes written, or -1. */
 long    listdir(const char *path, char *buf, size_t len);
+/* Number of physical memory frames (4 KiB) in use system-wide (for tests). */
+long    frames_used(void);
 
 #endif /* _UNISTD_H */

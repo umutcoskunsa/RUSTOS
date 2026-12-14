@@ -1038,12 +1038,12 @@ impl crate::fs::OpenFile for Ext2File {
 }
 
 impl FileSystem for Ext2Fs {
-    fn open_read(self: alloc::sync::Arc<Self>, path: &str, uid: u16, gid: u16) -> Option<alloc::boxed::Box<dyn crate::fs::OpenFile>> {
+    fn open_read(self: alloc::sync::Arc<Self>, path: &str, uid: u16, gid: u16) -> Option<alloc::sync::Arc<dyn crate::fs::OpenFile>> {
         let inode = self.read_inode(self.resolve_path(path)?)?;
         if inode.i_mode & 0xF000 != 0x8000 { return None; } // regular files only
         if !self.check_access(&inode, 4, uid, gid) { return None; }
         let block_size = self.inner.lock().block_size;
-        Some(alloc::boxed::Box::new(Ext2File { fs: self, inode, block_size }))
+        Some(alloc::sync::Arc::new(Ext2File { fs: self, inode, block_size }))
     }
 
     fn can_write(&self, path: &str, uid: u16, gid: u16) -> bool {

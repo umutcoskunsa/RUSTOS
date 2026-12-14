@@ -1,7 +1,6 @@
 use alloc::vec::Vec;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::boxed::Box;
 use spin::Mutex;
 use alloc::collections::BTreeMap;
 use lazy_static::lazy_static;
@@ -22,7 +21,7 @@ impl Creds {
 
 /// A file opened for reading. Reads go to the disk on demand instead of
 /// loading the whole file into memory.
-pub trait OpenFile: Send {
+pub trait OpenFile: Send + Sync {
     fn size(&self) -> u64;
     /// Read up to `buf.len()` bytes at `offset`. Returns the number of bytes read
     /// (0 at end of file).
@@ -45,7 +44,7 @@ pub trait FileSystem: Send + Sync {
     }
     /// Open a file for streaming reads. Drivers that do not support it return
     /// None and the VFS falls back to reading the whole file.
-    fn open_read(self: Arc<Self>, _path: &str, _uid: u16, _gid: u16) -> Option<Box<dyn OpenFile>> {
+    fn open_read(self: Arc<Self>, _path: &str, _uid: u16, _gid: u16) -> Option<Arc<dyn OpenFile>> {
         None
     }
     /// Whether `path` names a directory.
@@ -198,13 +197,18 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 }
 
 /// Open a file for streaming reads.
-pub fn open_read(path: &str) -> Option<Box<dyn OpenFile>> {
+pub fn open_read(path: &str) -> Option<Arc<dyn OpenFile>> {
     let (fs, rel, c) = resolve(path);
     if let Some(file) = fs.clone().open_read(&rel, c.uid, c.gid) {
         return Some(file);
     }
     let data = fs.read_file(&rel, c.uid, c.gid)?;
-    Some(Box::new(MemFile(data)))
+    Some(mem_file(data))
+}
+
+/// An in-memory file (e.g. a snapshot of a file open for writing, for mmap).
+pub fn mem_file(data: Vec<u8>) -> Arc<dyn OpenFile> {
+    Arc::new(MemFile(data))
 }
 
 pub fn write_file(path: &str, data: &[u8]) -> bool {

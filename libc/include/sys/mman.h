@@ -10,6 +10,9 @@
 #define MAP_ANONYMOUS 0x20
 #define MAP_FAILED ((void *)-1)
 
+/* Anonymous mappings are zero-filled on first touch. File mappings are private
+   copies (MAP_SHARED behaves like MAP_PRIVATE): pages are read from the file on
+   first touch and writes are not written back. */
 void *mmap(void *addr, size_t length, int prot, int flags, int fd, size_t offset);
 int munmap(void *addr, size_t length);
 

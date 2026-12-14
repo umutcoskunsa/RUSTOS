@@ -24,6 +24,10 @@ const MAX_FRAMES: usize = (PHYS_LIMIT / 4096) as usize;
 /// One bit per 4KiB frame below PHYS_LIMIT; 1 = used/reserved. Lives in .bss.
 static mut FRAME_BITMAP: [u64; MAX_FRAMES / 64] = [0; MAX_FRAMES / 64];
 
+/// Number of user mappings of each frame (copy-on-write sharing after fork).
+/// Only user pages are counted; page tables and kernel frames stay at 0.
+static mut FRAME_REFS: [u16; MAX_FRAMES] = [0; MAX_FRAMES];
+
 unsafe extern "C" {
     static _kernel_end: u8;
 }
@@ -152,6 +156,45 @@ pub fn alloc_zeroed_frame() -> Option<u64> {
 /// Return a frame obtained from `alloc_zeroed_frame` (or the global allocator).
 pub fn free_frame(phys: u64) {
     if let Some(fa) = GLOBAL_FRAME_ALLOCATOR.lock().as_mut() {
+        unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
+    }
+}
+
+fn frame_refs() -> &'static mut [u16; MAX_FRAMES] {
+    unsafe { &mut *core::ptr::addr_of_mut!(FRAME_REFS) }
+}
+
+/// Allocate a zeroed frame for a user page, with one reference.
+pub fn alloc_user_frame() -> Option<u64> {
+    let phys = alloc_zeroed_frame()?;
+    let _guard = GLOBAL_FRAME_ALLOCATOR.lock(); // serializes reference count updates
+    frame_refs()[(phys / 4096) as usize] = 1;
+    Some(phys)
+}
+
+/// Add a user mapping of `phys` (it is now shared copy-on-write).
+pub fn share_user_frame(phys: u64) {
+    let _guard = GLOBAL_FRAME_ALLOCATOR.lock();
+    let r = &mut frame_refs()[(phys / 4096) as usize];
+    *r = r.checked_add(1).expect("frame reference count overflow");
+}
+
+/// Number of user mappings of `phys`.
+pub fn user_frame_refs(phys: u64) -> u16 {
+    let _guard = GLOBAL_FRAME_ALLOCATOR.lock();
+    frame_refs()[(phys / 4096) as usize]
+}
+
+/// Drop one user mapping of `phys`; the frame is freed with the last one.
+pub fn release_user_frame(phys: u64) {
+    let mut guard = GLOBAL_FRAME_ALLOCATOR.lock();
+    let r = &mut frame_refs()[(phys / 4096) as usize];
+    if *r > 1 {
+        *r -= 1;
+        return;
+    }
+    *r = 0;
+    if let Some(fa) = guard.as_mut() {
         unsafe { fa.deallocate_frame(PhysFrame::containing_address(PhysAddr::new(phys))); }
     }
 }

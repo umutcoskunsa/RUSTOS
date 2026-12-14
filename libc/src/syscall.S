@@ -135,16 +135,17 @@ getcwd:
     ret
 
 ; void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t off)
-; For anonymous mmap: mmap(NULL, len, PROT_RW, MAP_ANON|MAP_PRIVATE, -1, 0)
-; We pack: rdi=addr, rsi=len, rdx=flags — kernel only checks len+flags for anon
+; C args: addr=rdi, len=rsi, prot=rdx, flags=rcx, fd=r8, off=r9
+; Syscall args are the same except the 4th goes in r10 (rcx is used by SYSCALL)
 global mmap
 mmap:
-    ; C args: addr=rdi, len=rsi, prot=rdx, flags=rcx, fd=r8, off=r9
-    ; Kernel dispatch(arg1=addr, arg2=len, arg3=flags, num=9)
+    mov r10, rcx
     mov rax, 9
-    mov rdx, rcx   ; flags (4th C arg) -> rdx (kernel arg3)
     syscall
     ret
+
+SIMPLE_SYSCALL munmap, 11         ; int munmap(void *addr, size_t len)
+SIMPLE_SYSCALL frames_used, 402   ; long frames_used(void) — physical frames in use
 
 ; void _exit(int status) — raw exit without atexit handlers
 global _exit

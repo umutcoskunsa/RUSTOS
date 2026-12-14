@@ -1,5 +1,4 @@
 use alloc::sync::Arc;
-use alloc::boxed::Box;
 use alloc::collections::VecDeque;
 use spin::Mutex;
 
@@ -38,7 +37,7 @@ impl Drop for FileState {
 }
 
 pub struct ReadHandle {
-    pub file: Box<dyn crate::fs::OpenFile>,
+    pub file: Arc<dyn crate::fs::OpenFile>,
     pub offset: u64,
 }
 

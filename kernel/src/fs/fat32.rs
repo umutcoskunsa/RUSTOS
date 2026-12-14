@@ -573,11 +573,11 @@ impl super::FileSystem for Fat32Fs {
         Fat32::from_disk()?.read_file(filename)
     }
 
-    fn open_read(self: alloc::sync::Arc<Self>, filename: &str, _uid: u16, _gid: u16) -> Option<alloc::boxed::Box<dyn super::OpenFile>> {
+    fn open_read(self: alloc::sync::Arc<Self>, filename: &str, _uid: u16, _gid: u16) -> Option<alloc::sync::Arc<dyn super::OpenFile>> {
         let fs = Fat32::from_disk()?;
         let (cluster, size) = fs.find_file(filename)?;
         let clusters = fs.chain_clusters(cluster);
-        Some(alloc::boxed::Box::new(Fat32File { fs, clusters, size: size as u64 }))
+        Some(alloc::sync::Arc::new(Fat32File { fs, clusters, size: size as u64 }))
     }
 
     fn write_file(&self, filename: &str, data: &[u8], _uid: u16, _gid: u16) -> bool {

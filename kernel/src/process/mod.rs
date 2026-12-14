@@ -68,6 +68,22 @@ pub struct SyscallFrame {
     pub user_rsp: u64,
 }
 
+/// A lazily populated region of user memory created by mmap. Pages are filled on
+/// first touch: zeroed (Anon) or read from the file (File, private copy).
+#[derive(Clone)]
+pub struct Vma {
+    pub start: u64,
+    pub end:   u64,
+    pub kind:  VmaKind,
+}
+
+#[derive(Clone)]
+pub enum VmaKind {
+    Anon,
+    /// `offset` is the file position that corresponds to `start`
+    File { file: alloc::sync::Arc<dyn crate::fs::OpenFile>, offset: u64 },
+}
+
 pub struct Process {
     pub pid:          usize,
     /// Parent PID; 0 means the kernel console is the parent
@@ -79,7 +95,9 @@ pub struct Process {
     pub kernel_rsp:   u64,                     // RSP referencing the InterruptFrame
     pub fd_table:     Vec<Option<FileDescriptor>>,
     pub heap_end:     u64,                     // Current program break (brk)
-    pub mmap_end:     u64,                     // Next free address for anonymous mmap
+    pub mmap_end:     u64,                     // Next free address for mmap
+    /// mmap regions. The stack and the brk heap are implicit lazy regions.
+    pub vmas:         Vec<Vma>,
     pub uid:          u16,
     pub gid:          u16,
     pub cwd:          String,
@@ -166,7 +184,7 @@ fn build_image(cr3: u64, elf: &[u8], argv: &[String]) -> Result<(u64, u64), &'st
         "Invalid ELF binary"
     })?;
 
-    let stack_bottom = vm::USER_STACK_TOP - vm::USER_STACK_SIZE;
+    let stack_bottom = vm::USER_STACK_TOP - vm::USER_STACK_MAX;
     for seg in &info.segments {
         if !vm::is_user_range(seg.vaddr, seg.memsz) || seg.vaddr + seg.memsz > stack_bottom {
             return Err("ELF segment outside user memory");
@@ -184,7 +202,7 @@ fn build_image(cr3: u64, elf: &[u8], argv: &[String]) -> Result<(u64, u64), &'st
         }
     }
 
-    vm::ensure_user_range(cr3, stack_bottom, vm::USER_STACK_SIZE).map_err(|_| "Out of memory")?;
+    // The rest of the stack is allocated on first touch (see resolve_user_fault)
     let rsp = setup_user_stack(cr3, argv)?;
     Ok((info.entry, rsp))
 }
@@ -193,6 +211,11 @@ fn build_image(cr3: u64, elf: &[u8], argv: &[String]) -> Result<(u64, u64), &'st
 /// [rsp] = argc, then argv pointers, NULL, envp NULL, auxv AT_NULL; strings above.
 fn setup_user_stack(cr3: u64, argv: &[String]) -> Result<u64, &'static str> {
     let fail = |_| "Failed to build user stack";
+    // Map the pages argv will occupy (plus room for the program's first frames)
+    let strings: u64 = argv.iter().map(|a| a.len() as u64 + 1).sum();
+    let needed = strings + (argv.len() as u64 + 5) * 8 + 4096;
+    if needed > vm::USER_STACK_MAX / 2 { return Err("Argument list too long"); }
+    vm::ensure_user_range(cr3, vm::USER_STACK_TOP - needed, needed).map_err(fail)?;
     let mut sp = vm::USER_STACK_TOP;
     let mut ptrs = Vec::with_capacity(argv.len());
     for arg in argv {
@@ -254,6 +277,7 @@ pub fn spawn(elf: &[u8], name: &str, argv: &[String], ctx: SpawnContext) -> Resu
         fd_table: ctx.fd_table,
         heap_end: vm::USER_HEAP_BASE,
         mmap_end: vm::USER_MMAP_BASE,
+        vmas: Vec::new(),
         uid: ctx.creds.uid,
         gid: ctx.creds.gid,
         cwd: ctx.cwd,
@@ -273,13 +297,19 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
     let me = current_pid();
     let parent = without_interrupts(|| {
         PROCESS_TABLE.lock().iter().find(|p| p.pid == me).map(|p| {
-            (p.cr3, p.name.clone(), p.fd_table.clone(), p.heap_end, p.mmap_end, p.uid, p.gid, p.cwd.clone())
+            (p.cr3, p.name.clone(), p.fd_table.clone(), p.heap_end, p.mmap_end, p.vmas.clone(),
+             p.uid, p.gid, p.cwd.clone())
         })
     });
-    let (parent_cr3, name, fd_table, heap_end, mmap_end, uid, gid, cwd) = parent.ok_or("No current process")?;
+    let (parent_cr3, name, fd_table, heap_end, mmap_end, vmas, uid, gid, cwd) =
+        parent.ok_or("No current process")?;
 
+    // Share every page copy-on-write instead of copying memory
     let cr3 = vm::new_address_space().map_err(|_| "Out of memory")?;
-    if vm::clone_user_space(parent_cr3, cr3).is_err() {
+    let shared = vm::share_user_space(parent_cr3, cr3);
+    // The parent's pages just became read-only: drop its stale writable TLB entries
+    unsafe { write_cr3(parent_cr3); }
+    if shared.is_err() {
         vm::free_address_space(cr3);
         return Err("Out of memory");
     }
@@ -296,7 +326,7 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
     let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
     let child = Process {
         pid, ppid: me, name, state: ProcessState::Ready, cr3, kernel_stack, kernel_rsp,
-        fd_table, heap_end, mmap_end, uid, gid, cwd, on_cpu: false,
+        fd_table, heap_end, mmap_end, vmas, uid, gid, cwd, on_cpu: false,
     };
     without_interrupts(|| PROCESS_TABLE.lock().push(child));
     crate::serial_println!("PROCESS: PID {} forked child PID {}", me, pid);
@@ -313,6 +343,7 @@ pub fn exec_current(frame: &mut SyscallFrame, elf: &[u8], name: &str, argv: &[St
             p.name = String::from(name);
             p.heap_end = vm::USER_HEAP_BASE;
             p.mmap_end = vm::USER_MMAP_BASE;
+            p.vmas.clear();
             core::mem::replace(&mut p.cr3, image.cr3)
         })
     });
@@ -328,6 +359,131 @@ pub fn exec_current(frame: &mut SyscallFrame, elf: &[u8], name: &str, argv: &[St
     *frame = SyscallFrame { rcx: image.entry, r11: 0x202, user_rsp: image.rsp, ..Default::default() };
     crate::serial_println!("PROCESS: PID {} exec'd {} (entry={:#x})", me, name, image.entry);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Demand paging
+// ---------------------------------------------------------------------------
+
+/// How a not-yet-present user page gets its contents.
+enum Backing {
+    Zero,
+    File(alloc::sync::Arc<dyn crate::fs::OpenFile>, u64),
+}
+
+/// Handle a page fault at `addr` in the calling process: allocate a lazy page
+/// (stack, heap, mmap) or break copy-on-write sharing. Returns false if the
+/// access is invalid (the caller then kills the process).
+pub fn resolve_user_fault(addr: u64, write: bool) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    let me = current_pid();
+    if me == 0 || !vm::is_user_range(addr, 1) {
+        return false;
+    }
+    let page = addr & !0xFFF;
+
+    let found = without_interrupts(|| {
+        PROCESS_TABLE.lock().iter().find(|p| p.pid == me).map(|p| {
+            let in_stack = (vm::USER_STACK_TOP - vm::USER_STACK_MAX..vm::USER_STACK_TOP).contains(&page);
+            let in_heap = (vm::USER_HEAP_BASE..p.heap_end).contains(&page);
+            let backing = if in_stack || in_heap {
+                Some(Backing::Zero)
+            } else {
+                p.vmas.iter().find(|v| v.start <= page && page < v.end).map(|v| match &v.kind {
+                    VmaKind::Anon => Backing::Zero,
+                    VmaKind::File { file, offset } => Backing::File(file.clone(), offset + (page - v.start)),
+                })
+            };
+            (p.cr3, backing)
+        })
+    });
+    let Some((cr3, backing)) = found else { return false };
+
+    let ok = match vm::lookup(cr3, page) {
+        Some((_, flags)) => {
+            if !write || flags.contains(PageTableFlags::WRITABLE) {
+                true // already present (stale TLB entry): just retry
+            } else if flags.contains(vm::COW) {
+                vm::break_cow(cr3, page).is_ok()
+            } else {
+                false // write to a read-only page
+            }
+        }
+        None => match backing {
+            None => false,
+            Some(Backing::Zero) => vm::ensure_user_page(cr3, page).is_ok(),
+            Some(Backing::File(file, offset)) => match crate::memory::alloc_user_frame() {
+                Some(frame) => {
+                    // Bytes past the end of the file stay zero
+                    let buf = unsafe { core::slice::from_raw_parts_mut(crate::memory::phys_to_virt(frame), 4096) };
+                    file.read_at(offset, buf);
+                    vm::map_user_frame(cr3, page, frame).is_ok()
+                }
+                None => false,
+            },
+        },
+    };
+    if ok && cr3 == read_cr3() {
+        vm::flush_page(page);
+    }
+    ok
+}
+
+/// Make sure [addr, addr+len) is mapped (and writable if `write`) before the
+/// kernel touches it, so syscalls never take page faults while holding locks.
+pub fn prefault(addr: u64, len: u64, write: bool) -> bool {
+    use x86_64::structures::paging::PageTableFlags;
+    if len == 0 { return true; }
+    if !vm::is_user_range(addr, len) { return false; }
+    let me = current_pid();
+    let cr3 = without_interrupts(|| PROCESS_TABLE.lock().iter().find(|p| p.pid == me).map(|p| p.cr3));
+    let Some(cr3) = cr3 else { return false };
+    let mut page = addr & !0xFFF;
+    while page < addr + len {
+        let ready = match vm::lookup(cr3, page) {
+            Some((_, flags)) => !write || flags.contains(PageTableFlags::WRITABLE),
+            None => false,
+        };
+        if !ready && !resolve_user_fault(page, write) {
+            return false;
+        }
+        page += 4096;
+    }
+    true
+}
+
+/// munmap(): remove [start, end) from the calling process's mmap regions and
+/// drop any pages mapped there.
+pub fn unmap_current(start: u64, end: u64) {
+    let me = current_pid();
+    let cr3 = without_interrupts(|| {
+        let mut table = PROCESS_TABLE.lock();
+        let p = table.iter_mut().find(|p| p.pid == me)?;
+        let mut kept = Vec::new();
+        for v in p.vmas.drain(..) {
+            if v.end <= start || v.start >= end {
+                kept.push(v);
+                continue;
+            }
+            // Keep the parts of the region outside [start, end)
+            if v.start < start {
+                kept.push(Vma { start: v.start, end: start, kind: v.kind.clone() });
+            }
+            if v.end > end {
+                let kind = match &v.kind {
+                    VmaKind::Anon => VmaKind::Anon,
+                    VmaKind::File { file, offset } => VmaKind::File { file: file.clone(), offset: offset + (end - v.start) },
+                };
+                kept.push(Vma { start: end, end: v.end, kind });
+            }
+        }
+        p.vmas = kept;
+        Some(p.cr3)
+    });
+    if let Some(cr3) = cr3 {
+        vm::unmap_range(cr3, start, end);
+        unsafe { write_cr3(cr3); } // flush the TLB
+    }
 }
 
 // ---------------------------------------------------------------------------

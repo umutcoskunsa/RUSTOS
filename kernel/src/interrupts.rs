@@ -161,6 +161,12 @@ extern "x86-interrupt" fn page_fault_handler(
     use x86_64::registers::control::Cr2;
 
     let addr = Cr2::read().as_u64();
+    // First touch of a lazy page or a write to a copy-on-write page: fix it up
+    // and retry the instruction
+    let write = error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE);
+    if crate::vm::is_user_range(addr, 1) && crate::process::resolve_user_fault(addr, write) {
+        return;
+    }
     kill_faulting_process(&stack_frame, "page fault", crate::vm::is_user_range(addr, 1));
 
     println!("EXCEPTION: PAGE FAULT");

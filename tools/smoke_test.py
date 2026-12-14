@@ -53,6 +53,7 @@ DEFAULT_SUITE = [
     ("parent", r"PARENT: Received message: Hello from the Child Process!", 30),
     ("waittest", r"WAITTEST: PASS", 30),
     ("forktest", r"FORKTEST: PASS", 30),
+    ("memtest", r"MEMTEST: PASS", 60),
     ("ls | cat", r"WAITTEST\.ELF", 15),
     ("echo saved to fat32 > out.txt", PROMPT, 15),
     ("cat out.txt", r"saved to fat32", 10),
@@ -69,6 +70,7 @@ DEFAULT_SUITE = [
     ("stress hello.elf 40", r"STRESS: 40 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
     ("stress forktest.elf 5", r"STRESS: 5 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
     ("stress crash.elf 5", r"STRESS: 5 runs, frames before=(\d+) after=\1 \(no leak\)", 60),
+    ("stress memtest.elf 3", r"STRESS: 3 runs, frames before=(\d+) after=\1 \(no leak\)", 120),
     ("ps", r"PID  \| PPID", 10),
     # Credentials are per process and inherited: a non-root shell cannot
     # overwrite root's 0644 file on ext2

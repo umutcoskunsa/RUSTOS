@@ -17,7 +17,8 @@ pub const SYS_WRITE:       u64 = 1;
 pub const SYS_OPEN:        u64 = 2;   // (path_ptr, path_len, flags)
 pub const SYS_CLOSE:       u64 = 3;
 pub const SYS_LSEEK:       u64 = 8;
-pub const SYS_MMAP:        u64 = 9;   // anonymous only: (addr, len, flags)
+pub const SYS_MMAP:        u64 = 9;   // (addr, len, prot, flags, fd, offset)
+pub const SYS_MUNMAP:      u64 = 11;
 pub const SYS_SBRK:        u64 = 12;  // Linux brk
 pub const SYS_PIPE:        u64 = 22;
 pub const SYS_SCHED_YIELD: u64 = 24;
@@ -42,6 +43,7 @@ pub const SYS_SETGID:      u64 = 106;
 pub const SYS_GETPPID:     u64 = 110;
 pub const SYS_SPAWN:       u64 = 400; // Custom: (path_ptr, path_len)
 pub const SYS_LISTDIR:     u64 = 401; // Custom: (path, buf, len) -> '\n'-separated names
+pub const SYS_FRAMES:      u64 = 402; // Custom: physical frames in use (for tests)
 
 const ERR: u64 = u64::MAX;
 
@@ -151,7 +153,9 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
         SYS_OPEN        => sys_open(arg1, arg2, arg3),
         SYS_CLOSE       => sys_close(arg1),
         SYS_LSEEK       => sys_lseek(arg1, arg2, arg3),
-        SYS_MMAP        => sys_mmap(arg1, arg2, arg3),
+        SYS_MMAP        => sys_mmap(arg1, arg2, frame.r10, frame.r8, frame.r9),
+        SYS_MUNMAP      => sys_munmap(arg1, arg2),
+        SYS_FRAMES      => crate::memory::frame_stats().0 as u64,
         SYS_SBRK        => sys_sbrk(arg1),
         SYS_PIPE        => sys_pipe(arg1),
         SYS_SCHED_YIELD => { process::yield_now(); 0 }
@@ -184,17 +188,18 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
 // Helpers: user memory and the current process
 // =============================================================================
 
-/// Borrow user memory. Only checks that the range lies in user space; an
-/// unmapped page faults and kills the process (see interrupts.rs).
+/// Borrow user memory. The pages are faulted in up front (lazy pages
+/// allocated, copy-on-write broken for writes), so the kernel never page-faults
+/// on them later while holding a lock. Invalid ranges return None (EFAULT).
 fn user_bytes<'a>(ptr: u64, len: u64) -> Option<&'a [u8]> {
     if len == 0 { return Some(&[]); }
-    if !vm::is_user_range(ptr, len) { return None; }
+    if !process::prefault(ptr, len, false) { return None; }
     Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
 
 fn user_bytes_mut<'a>(ptr: u64, len: u64) -> Option<&'a mut [u8]> {
     if len == 0 { return Some(&mut []); }
-    if !vm::is_user_range(ptr, len) { return None; }
+    if !process::prefault(ptr, len, true) { return None; }
     Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
@@ -245,37 +250,58 @@ fn install_fd(fd_obj: FileDescriptor) -> u64 {
 
 /// SYS_BRK: Linux brk(addr) sets the break to `addr` and returns the NEW break.
 /// If addr is 0 or invalid, it returns the CURRENT break.
+/// Pages are allocated on first touch, so growing only moves the break;
+/// shrinking frees the pages above the new break.
 fn sys_sbrk(addr: u64) -> u64 {
     let Some((old_break, cr3)) = with_current(|p| (p.heap_end, p.cr3)) else { return ERR };
     if addr <= vm::USER_HEAP_BASE || addr > vm::USER_MMAP_BASE {
         return old_break;
     }
     let new_break = (addr + 0xFFF) & !0xFFF;
-    if new_break > old_break && vm::ensure_user_range(cr3, old_break, new_break - old_break).is_err() {
-        return old_break; // out of memory: the break does not move
-    }
-    // Shrinking keeps the pages mapped; they are freed when the process exits
     with_current(|p| p.heap_end = new_break);
+    if new_break < old_break {
+        vm::unmap_range(cr3, new_break, old_break);
+        unsafe { core::arch::asm!("mov cr3, {}", in(reg) cr3); } // flush the TLB
+    }
     new_break
 }
 
-/// SYS_MMAP: minimal anonymous mmap (zeroed pages from the mmap region).
-/// arg1 = addr hint (ignored), arg2 = length, arg3 = flags.
-fn sys_mmap(_addr: u64, length: u64, flags: u64) -> u64 {
+/// SYS_MMAP: (addr hint (ignored), length, prot (ignored), flags, fd, offset).
+/// Anonymous mappings are zero-filled on first touch. File mappings are private
+/// copies: pages are read from the file on first touch and writes stay in memory.
+fn sys_mmap(_addr: u64, length: u64, flags: u64, fd: u64, offset: u64) -> u64 {
     const MAP_ANONYMOUS: u64 = 0x20;
-    if flags & MAP_ANONYMOUS == 0 {
-        crate::serial_println!("SYS_MMAP: File-backed mmap not supported yet.");
-        return ERR;
-    }
     if length == 0 { return ERR; }
     let len = (length + 0xFFF) & !0xFFF;
 
-    let Some((base, cr3)) = with_current(|p| (p.mmap_end, p.cr3)) else { return ERR };
-    if base + len > vm::USER_END || vm::ensure_user_range(cr3, base, len).is_err() {
-        return ERR;
-    }
-    with_current(|p| p.mmap_end = base + len);
-    base
+    let kind = if flags & MAP_ANONYMOUS != 0 {
+        process::VmaKind::Anon
+    } else {
+        if offset % 4096 != 0 { return ERR; }
+        let file = match get_fd(fd) {
+            Some(FileDescriptor::ReadOnly(h)) => h.lock().file.clone(),
+            // Open for writing: map a snapshot of the buffered contents
+            Some(FileDescriptor::File(f)) => crate::fs::mem_file(f.lock().data.clone()),
+            _ => return ERR,
+        };
+        process::VmaKind::File { file, offset }
+    };
+
+    with_current(|p| {
+        let base = p.mmap_end;
+        // Leave an unmapped guard page between regions
+        if base + len + 4096 > vm::USER_END { return ERR; }
+        p.mmap_end = base + len + 4096;
+        p.vmas.push(process::Vma { start: base, end: base + len, kind });
+        base
+    }).unwrap_or(ERR)
+}
+
+/// SYS_MUNMAP: (addr, length)
+fn sys_munmap(addr: u64, length: u64) -> u64 {
+    if addr % 4096 != 0 || length == 0 || !vm::is_user_range(addr, length) { return ERR; }
+    process::unmap_current(addr, addr + ((length + 0xFFF) & !0xFFF));
+    0
 }
 
 // =============================================================================
