@@ -85,7 +85,7 @@ fn kill_faulting_process(stack_frame: &InterruptStackFrame, what: &str, user_add
     let pid = crate::process::current_pid();
     if pid != 0 && (from_user || user_address_fault) {
         println!("Process {} killed: {} at {:?}", pid, what, stack_frame.instruction_pointer);
-        crate::process::exit_current(crate::process::SIGSEGV);
+        crate::process::exit_current(crate::signal::SIGSEGV as i64);
     }
 }
 

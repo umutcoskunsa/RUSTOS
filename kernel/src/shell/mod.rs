@@ -365,7 +365,11 @@ fn spawn_program(filename: &str, args: &[&str]) -> Result<usize, String> {
 fn run_foreground(filename: &str, args: &[&str]) {
     match spawn_program(filename, args) {
         Ok(pid) => {
+            // The program leads its own process group and owns the console
+            // (Ctrl-C/Ctrl-Z go to it) until it exits
+            crate::console::set_foreground(pid);
             let status = crate::process::wait_kernel_child(pid);
+            crate::console::set_foreground(0);
             if status != 0 {
                 crate::println!("[{} exited with status {:#x}]", filename, status);
             }
@@ -384,6 +388,7 @@ fn cmd_ps() {
                 crate::process::ProcessState::Ready      => "Ready",
                 crate::process::ProcessState::Running    => "Running",
                 crate::process::ProcessState::Blocked    => "Blocked",
+                crate::process::ProcessState::Stopped(_) => "Stopped",
                 crate::process::ProcessState::Zombie(_)  => "Zombie",
             };
             crate::println!("{:<4} | {:<4} | {:<4} | {:<14} | {:<10} | {:#x}",
@@ -395,7 +400,7 @@ fn cmd_ps() {
 fn cmd_kill(pid_str: &str) {
     if let Ok(pid) = pid_str.parse::<usize>() {
         let creds = crate::fs::KERNEL_CONTEXT.lock().creds;
-        match crate::process::kill(pid, creds) {
+        match crate::signal::send(pid as i64, crate::signal::SIGKILL, creds) {
             Ok(_) => crate::println!("Process {} killed.", pid),
             Err(e) => crate::println!("Error: {}", e),
         }

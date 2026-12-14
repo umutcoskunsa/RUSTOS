@@ -99,7 +99,33 @@ SIMPLE_SYSCALL getgid, 104        ; int getgid(void)
 SIMPLE_SYSCALL setuid, 105        ; int setuid(int uid)
 SIMPLE_SYSCALL setgid, 106        ; int setgid(int gid)
 SIMPLE_SYSCALL sched_yield, 24    ; int sched_yield(void)
-SIMPLE_SYSCALL kill, 62           ; int kill(int pid)
+SIMPLE_SYSCALL kill, 62           ; int kill(int pid, int sig)
+SIMPLE_SYSCALL setpgid, 109       ; int setpgid(int pid, int pgid)
+SIMPLE_SYSCALL getpgid, 121       ; int getpgid(int pid)
+SIMPLE_SYSCALL __sigaction, 13    ; long __sigaction(int sig, handler, restorer)
+
+; void __restore_rt(void) — signal handlers return here; restores the
+; interrupted context. Never returns.
+global __restore_rt
+__restore_rt:
+    mov rax, 15
+    syscall
+    ud2
+
+; int tcsetpgrp(int fd, int pgid) — make pgid the console's foreground group
+global tcsetpgrp
+tcsetpgrp:
+    mov rdi, rsi
+    mov rax, 403
+    syscall
+    ret
+
+; int tcgetpgrp(int fd)
+global tcgetpgrp
+tcgetpgrp:
+    mov rax, 404
+    syscall
+    ret
 
 ; int execv(const char *path, char *const argv[])
 global execv

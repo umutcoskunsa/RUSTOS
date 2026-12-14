@@ -30,14 +30,14 @@ pub const YIELD_VECTOR: u8 = 0x81;
 /// Wait statuses use the Linux encoding: exit code in bits 8..15 for a normal
 /// exit, or the terminating signal number in bits 0..6.
 pub fn exit_status(code: u8) -> i64 { (code as i64) << 8 }
-pub const SIGKILL: i64 = 9;
-pub const SIGSEGV: i64 = 11;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProcessState {
     Ready,
     Running,
     Blocked,
+    /// Stopped by a signal (SIGSTOP/SIGTSTP/...) until SIGCONT
+    Stopped(u8),
     Zombie(i64),
 }
 
@@ -101,6 +101,17 @@ pub struct Process {
     pub uid:          u16,
     pub gid:          u16,
     pub cwd:          String,
+    /// Process group (job) - signals from the terminal go to a whole group
+    pub pgid:         usize,
+    /// Signal state: bit n = signal n
+    pub pending:      u64,
+    pub blocked:      u64,
+    /// SIG_DFL (0), SIG_IGN (1) or a user handler address, per signal
+    pub handlers:     [u64; 32],
+    /// User code that calls rt_sigreturn when a handler returns
+    pub restorer:     u64,
+    /// A stop has been reported to the parent by waitpid(WUNTRACED)
+    pub stop_reported: bool,
     /// True while some CPU may still be executing on this process's kernel stack.
     /// Set when the process is scheduled in; cleared by the next schedule on that
     /// CPU after it switched away. A Ready process is only picked when it is not
@@ -119,6 +130,8 @@ pub struct SpawnContext {
     pub creds: Creds,
     pub cwd: String,
     pub fd_table: Vec<Option<FileDescriptor>>,
+    /// Process group to join; None starts a new group led by the new process
+    pub pgid: Option<usize>,
 }
 
 impl SpawnContext {
@@ -132,6 +145,7 @@ impl SpawnContext {
                     creds: Creds { uid: p.uid, gid: p.gid },
                     cwd: p.cwd.clone(),
                     fd_table: p.fd_table.clone(),
+                    pgid: Some(p.pgid),
                 })
             });
             if let Some(ctx) = ctx {
@@ -148,6 +162,7 @@ impl SpawnContext {
                 Some(FileDescriptor::StandardOutput),
                 Some(FileDescriptor::StandardError),
             ],
+            pgid: None,
         }
     }
 }
@@ -281,6 +296,12 @@ pub fn spawn(elf: &[u8], name: &str, argv: &[String], ctx: SpawnContext) -> Resu
         uid: ctx.creds.uid,
         gid: ctx.creds.gid,
         cwd: ctx.cwd,
+        pgid: ctx.pgid.unwrap_or(pid),
+        pending: 0,
+        blocked: 0,
+        handlers: [crate::signal::SIG_DFL; 32],
+        restorer: 0,
+        stop_reported: false,
         on_cpu: false,
     };
     without_interrupts(|| PROCESS_TABLE.lock().push(proc));
@@ -298,10 +319,10 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
     let parent = without_interrupts(|| {
         PROCESS_TABLE.lock().iter().find(|p| p.pid == me).map(|p| {
             (p.cr3, p.name.clone(), p.fd_table.clone(), p.heap_end, p.mmap_end, p.vmas.clone(),
-             p.uid, p.gid, p.cwd.clone())
+             p.uid, p.gid, p.cwd.clone(), p.pgid, p.blocked, p.handlers, p.restorer)
         })
     });
-    let (parent_cr3, name, fd_table, heap_end, mmap_end, vmas, uid, gid, cwd) =
+    let (parent_cr3, name, fd_table, heap_end, mmap_end, vmas, uid, gid, cwd, pgid, blocked, handlers, restorer) =
         parent.ok_or("No current process")?;
 
     // Share every page copy-on-write instead of copying memory
@@ -326,9 +347,22 @@ pub fn fork_current(frame: &SyscallFrame) -> Result<usize, &'static str> {
     let pid = NEXT_PID.fetch_add(1, Ordering::SeqCst);
     let child = Process {
         pid, ppid: me, name, state: ProcessState::Ready, cr3, kernel_stack, kernel_rsp,
-        fd_table, heap_end, mmap_end, vmas, uid, gid, cwd, on_cpu: false,
+        fd_table, heap_end, mmap_end, vmas, uid, gid, cwd,
+        pgid, pending: 0, blocked, handlers, restorer, stop_reported: false,
+        on_cpu: false,
     };
-    without_interrupts(|| PROCESS_TABLE.lock().push(child));
+    // If the parent was killed meanwhile, the child must not be left behind
+    // with a dead parent PID: init (or the kernel) adopts it.
+    let mut child = child;
+    without_interrupts(|| {
+        let mut table = PROCESS_TABLE.lock();
+        let parent_alive = table.iter().any(|p| p.pid == me && !matches!(p.state, ProcessState::Zombie(_)));
+        if !parent_alive {
+            let init_alive = table.iter().any(|p| p.pid == 1 && !matches!(p.state, ProcessState::Zombie(_)));
+            child.ppid = if init_alive { 1 } else { 0 };
+        }
+        table.push(child);
+    });
     crate::serial_println!("PROCESS: PID {} forked child PID {}", me, pid);
     Ok(pid)
 }
@@ -344,6 +378,11 @@ pub fn exec_current(frame: &mut SyscallFrame, elf: &[u8], name: &str, argv: &[St
             p.heap_end = vm::USER_HEAP_BASE;
             p.mmap_end = vm::USER_MMAP_BASE;
             p.vmas.clear();
+            // Caught signals go back to their default action; ignored stay ignored
+            for h in p.handlers.iter_mut() {
+                if *h != crate::signal::SIG_IGN { *h = crate::signal::SIG_DFL; }
+            }
+            p.restorer = 0;
             core::mem::replace(&mut p.cr3, image.cr3)
         })
     });
@@ -493,8 +532,13 @@ pub fn unmap_current(start: u64, end: u64) {
 /// Timer interrupt (vector 32): count the tick, then pick the next context.
 #[no_mangle]
 pub extern "C" fn process_schedule(old_rsp: u64) -> u64 {
-    crate::interrupts::TICK_COUNT.fetch_add(1, Ordering::Relaxed);
     crate::apic::end_of_interrupt();
+    // Every CPU has a timer; the boot CPU keeps time and watches the console
+    // for Ctrl-C / Ctrl-Z even when no process is reading it
+    if crate::apic::local_id() == 0 {
+        crate::interrupts::TICK_COUNT.fetch_add(1, Ordering::Relaxed);
+        crate::console::pump();
+    }
     schedule(old_rsp)
 }
 
@@ -666,9 +710,13 @@ fn mark_exited(table: &mut Vec<Process>, pid: usize, status: i64) -> Vec<Option<
 
     let Some(p) = table.iter_mut().find(|p| p.pid == pid) else { return Vec::new() };
     p.state = ProcessState::Zombie(status);
+    p.pending = 0;
     let fds = core::mem::take(&mut p.fd_table);
     let ppid = p.ppid;
     wake(table, ppid);
+    if let Some(pi) = table.iter().position(|p| p.pid == ppid) {
+        crate::signal::post(table, pi, crate::signal::SIGCHLD);
+    }
     fds
 }
 
@@ -692,26 +740,6 @@ pub fn exit_current(status: i64) -> ! {
     loop { x86_64::instructions::hlt(); }
 }
 
-/// Terminate a process by PID. Only root or the owner may kill a process.
-pub fn kill(pid: usize, sender: Creds) -> Result<(), &'static str> {
-    if pid != 0 && pid == current_pid() {
-        exit_current(SIGKILL);
-    }
-    let fds = without_interrupts(|| {
-        let mut table = PROCESS_TABLE.lock();
-        let p = table.iter().find(|p| p.pid == pid).ok_or("Process not found")?;
-        if let ProcessState::Zombie(_) = p.state {
-            return Err("Process is already a zombie");
-        }
-        if sender.uid != 0 && sender.uid != p.uid {
-            return Err("Permission denied");
-        }
-        Ok(mark_exited(&mut table, pid, SIGKILL))
-    })?;
-    drop(fds);
-    crate::serial_println!("PROCESS: PID {} was killed", pid);
-    Ok(())
-}
 
 /// Free everything a reaped process still owns.
 fn destroy(p: Process) {
@@ -733,32 +761,54 @@ fn take_zombie(table: &mut Vec<Process>, parent: usize, pid_sel: i64) -> Option<
 
 pub enum WaitResult {
     Reaped(usize, i64),
-    StillRunning, // WNOHANG and no child has exited yet
+    /// WUNTRACED: a child stopped (status encodes the stop signal)
+    Stopped(usize, i64),
+    StillRunning, // WNOHANG and no child has changed state yet
     NoChildren,
+    Interrupted,  // a signal arrived while waiting (EINTR)
 }
 
-/// waitpid() for the calling process. Blocks until a matching child exits
-/// unless `nohang` is set.
-pub fn wait(pid_sel: i64, nohang: bool) -> WaitResult {
+pub const WNOHANG: u64 = 1;
+pub const WUNTRACED: u64 = 2;
+
+/// waitpid() for the calling process. `pid_sel`: > 0 that child, -1 any child,
+/// 0 any child in the caller's process group, < -1 any child in group -pid_sel.
+/// Blocks until a matching child exits (or stops, with WUNTRACED) unless WNOHANG.
+pub fn wait(pid_sel: i64, options: u64) -> WaitResult {
     let me = current_pid();
     loop {
-        enum Step { Got(Process), NoChildren, NoHang, Block }
+        enum Step { Got(Process), Stopped(usize, i64), NoChildren, NoHang, Interrupted, Block }
         let step = without_interrupts(|| {
             let mut table = PROCESS_TABLE.lock();
-            let has_child = table.iter().any(|p| p.ppid == me && (pid_sel == -1 || p.pid as i64 == pid_sel));
-            if !has_child {
+            let my_pgid = table.iter().find(|p| p.pid == me).map_or(0, |p| p.pgid);
+            let matches = |p: &Process| p.ppid == me && match pid_sel {
+                -1 => true,
+                0 => p.pgid == my_pgid,
+                s if s > 0 => p.pid as i64 == s,
+                s => p.pgid as i64 == -s,
+            };
+            if !table.iter().any(|p| matches(p)) {
                 return Step::NoChildren;
             }
-            if let Some(z) = take_zombie(&mut table, me, pid_sel) {
-                return Step::Got(z);
+            if let Some(i) = table.iter().position(|p| matches(p) && matches!(p.state, ProcessState::Zombie(_)) && !p.on_cpu) {
+                return Step::Got(table.remove(i));
             }
-            if nohang {
+            if options & WUNTRACED != 0 {
+                if let Some(p) = table.iter_mut().find(|p| matches(p) && matches!(p.state, ProcessState::Stopped(_)) && !p.stop_reported) {
+                    p.stop_reported = true;
+                    let sig = match p.state { ProcessState::Stopped(s) => s as i64, _ => 0 };
+                    return Step::Stopped(p.pid, (sig << 8) | 0x7F);
+                }
+            }
+            if options & WNOHANG != 0 {
                 return Step::NoHang;
             }
-            // Still holding the lock, so a child cannot exit between the check and this
-            if let Some(p) = table.iter_mut().find(|p| p.pid == me) {
-                p.state = ProcessState::Blocked;
+            let Some(p) = table.iter_mut().find(|p| p.pid == me) else { return Step::NoChildren };
+            if crate::signal::deliverable(p) {
+                return Step::Interrupted;
             }
+            // Still holding the lock, so a child cannot exit between the check and this
+            p.state = ProcessState::Blocked;
             Step::Block
         });
         match step {
@@ -767,8 +817,10 @@ pub fn wait(pid_sel: i64, nohang: bool) -> WaitResult {
                 destroy(z);
                 return WaitResult::Reaped(pid, status);
             }
+            Step::Stopped(pid, status) => return WaitResult::Stopped(pid, status),
             Step::NoChildren => return WaitResult::NoChildren,
             Step::NoHang => return WaitResult::StillRunning,
+            Step::Interrupted => return WaitResult::Interrupted,
             Step::Block => yield_now(),
         }
     }

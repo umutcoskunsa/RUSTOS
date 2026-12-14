@@ -26,6 +26,7 @@ pub mod pci;
 pub mod net;
 pub mod graphics;
 pub mod console;
+pub mod signal;
 pub mod vm;
 extern crate alloc;
 

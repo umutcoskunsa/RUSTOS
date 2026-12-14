@@ -20,6 +20,8 @@ pub const SYS_LSEEK:       u64 = 8;
 pub const SYS_MMAP:        u64 = 9;   // (addr, len, prot, flags, fd, offset)
 pub const SYS_MUNMAP:      u64 = 11;
 pub const SYS_SBRK:        u64 = 12;  // Linux brk
+pub const SYS_RT_SIGACTION: u64 = 13; // simplified: (sig, handler, restorer) -> old handler
+pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_PIPE:        u64 = 22;
 pub const SYS_SCHED_YIELD: u64 = 24;
 pub const SYS_DUP2:        u64 = 33;
@@ -31,7 +33,7 @@ pub const SYS_FORK:        u64 = 57;
 pub const SYS_EXECVE:      u64 = 59;  // (path, argv, envp) - NUL-terminated strings
 pub const SYS_EXIT:        u64 = 60;
 pub const SYS_WAIT4:       u64 = 61;  // (pid, *status, options)
-pub const SYS_KILL:        u64 = 62;
+pub const SYS_KILL:        u64 = 62;  // (pid, sig): pid < 0 = process group, 0 = own group
 pub const SYS_GETCWD:      u64 = 79;  // (buf, size) -> length
 pub const SYS_CHDIR:       u64 = 80;
 pub const SYS_RENAME:      u64 = 82;
@@ -40,10 +42,14 @@ pub const SYS_GETUID:      u64 = 102;
 pub const SYS_GETGID:      u64 = 104;
 pub const SYS_SETUID:      u64 = 105;
 pub const SYS_SETGID:      u64 = 106;
+pub const SYS_SETPGID:     u64 = 109;
 pub const SYS_GETPPID:     u64 = 110;
+pub const SYS_GETPGID:     u64 = 121;
 pub const SYS_SPAWN:       u64 = 400; // Custom: (path_ptr, path_len)
 pub const SYS_LISTDIR:     u64 = 401; // Custom: (path, buf, len) -> '\n'-separated names
 pub const SYS_FRAMES:      u64 = 402; // Custom: physical frames in use (for tests)
+pub const SYS_TCSETPGRP:   u64 = 403; // Custom: (pgid) set the console's foreground group
+pub const SYS_TCGETPGRP:   u64 = 404; // Custom: console foreground group
 
 const ERR: u64 = u64::MAX;
 
@@ -54,8 +60,6 @@ const O_CREAT:   u64 = 0x40;
 const O_TRUNC:   u64 = 0x200;
 const O_APPEND:  u64 = 0x400;
 
-// wait4() options
-const WNOHANG: u64 = 1;
 
 /// Initialize the SYSCALL/SYSRET mechanism.
 pub fn init() {
@@ -147,7 +151,7 @@ unsafe extern "C" fn syscall_handler() {
 /// Rust syscall dispatcher - called from the naked handler above.
 extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut SyscallFrame) -> u64 {
     let frame = unsafe { &mut *frame };
-    match number {
+    let result = match number {
         SYS_READ        => sys_read(arg1, arg2, arg3),
         SYS_WRITE       => sys_write(arg1, arg2, arg3),
         SYS_OPEN        => sys_open(arg1, arg2, arg3),
@@ -163,7 +167,8 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
         SYS_SPAWN       => sys_spawn(arg1, arg2),
         SYS_FORK        => process::fork_current(frame).map_or(ERR, |pid| pid as u64),
         SYS_EXECVE      => sys_execve(frame, arg1, arg2),
-        SYS_WAIT4       => sys_wait4(arg1 as i64, arg2, arg3),
+        // pid_t is a 32-bit int in C: sign-extend it (the upper half of the register is garbage)
+        SYS_WAIT4       => sys_wait4(arg1 as i32 as i64, arg2, arg3),
         SYS_GETPID      => process::current_pid() as u64,
         SYS_GETPPID     => with_current(|p| p.ppid as u64).unwrap_or(ERR),
         SYS_GETUID      => with_current(|p| p.uid as u64).unwrap_or(ERR),
@@ -177,11 +182,19 @@ extern "C" fn dispatch(arg1: u64, arg2: u64, arg3: u64, number: u64, frame: *mut
         SYS_SCREEN_BLIT => sys_screen_blit(arg1, arg2 as u32, arg3 as u32),
         SYS_GETTICKS    => sys_getticks(),
         SYS_EXIT        => process::exit_current(process::exit_status(arg1 as u8)),
-        SYS_KILL        => sys_kill(arg1),
+        SYS_KILL        => sys_kill(arg1 as i32 as i64, arg2),
+        SYS_RT_SIGACTION => crate::signal::sigaction(arg1, arg2, arg3).unwrap_or(ERR),
+        SYS_RT_SIGRETURN => crate::signal::sigreturn(frame),
+        SYS_SETPGID     => sys_setpgid(arg1, arg2),
+        SYS_GETPGID     => sys_getpgid(arg1),
+        SYS_TCSETPGRP   => { crate::console::set_foreground(arg1 as usize); 0 }
+        SYS_TCGETPGRP   => crate::console::foreground() as u64,
         SYS_RENAME      => sys_rename(arg1, arg2, arg3),
         SYS_UNLINK      => sys_unlink(arg1, arg2),
         _               => ERR, // ENOSYS
-    }
+    };
+    // Pending signals are acted on before returning to user mode
+    crate::signal::deliver_on_syscall_return(frame, result)
 }
 
 // =============================================================================
@@ -314,7 +327,7 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
     let Some(buf) = user_bytes_mut(buf_ptr, len) else { return ERR };
     let Some(fd_obj) = get_fd(fd) else { return ERR };
     match fd_obj {
-        FileDescriptor::StandardInput => crate::console::read_stdin(buf) as u64,
+        FileDescriptor::StandardInput => crate::console::read_stdin(buf).map_or(ERR, |n| n as u64),
         FileDescriptor::PipeRead(end) => loop {
             let mut ready = |n: &mut usize| {
                 let mut pipe = end.pipe.lock();
@@ -334,6 +347,9 @@ fn sys_read(fd: u64, buf_ptr: u64, len: u64) -> u64 {
             if ready(&mut n) {
                 process::wake_blocked(); // writers may be waiting for space
                 return n as u64;
+            }
+            if crate::signal::interrupted() {
+                return ERR; // EINTR
             }
             // Block, then re-check so a write that raced with us is not missed
             process::block_current();
@@ -389,7 +405,20 @@ fn sys_write(fd: u64, buf_ptr: u64, len: u64) -> u64 {
                         written += n;
                         process::wake_blocked(); // readers may be waiting for data
                     }
-                    Err(true) => return if written > 0 { written as u64 } else { ERR }, // EPIPE
+                    Err(true) => {
+                        // EPIPE: nobody will ever read this
+                        let me = process::current_pid();
+                        x86_64::instructions::interrupts::without_interrupts(|| {
+                            let mut table = PROCESS_TABLE.lock();
+                            if let Some(i) = table.iter().position(|p| p.pid == me) {
+                                crate::signal::post(&mut table, i, crate::signal::SIGPIPE);
+                            }
+                        });
+                        return if written > 0 { written as u64 } else { ERR };
+                    }
+                    Err(false) if crate::signal::interrupted() => {
+                        return if written > 0 { written as u64 } else { ERR }; // EINTR
+                    }
                     Err(false) => {
                         process::block_current();
                         match try_write(written) {
@@ -583,25 +612,58 @@ fn sys_execve(frame: &mut SyscallFrame, path_ptr: u64, argv_ptr: u64) -> u64 {
 /// no such child.
 fn sys_wait4(pid: i64, status_ptr: u64, options: u64) -> u64 {
     if status_ptr != 0 && user_bytes(status_ptr, 4).is_none() { return ERR; }
-    match process::wait(pid, options & WNOHANG != 0) {
-        process::WaitResult::Reaped(child, status) => {
-            if let Some(out) = user_bytes_mut(status_ptr, 4).filter(|_| status_ptr != 0) {
-                out.copy_from_slice(&(status as i32).to_le_bytes());
-            }
-            child as u64
+    let (child, status) = match process::wait(pid, options) {
+        process::WaitResult::Reaped(child, status) => (child, status),
+        process::WaitResult::Stopped(child, status) => (child, status),
+        process::WaitResult::StillRunning => return 0,
+        process::WaitResult::NoChildren => return ERR,  // ECHILD
+        process::WaitResult::Interrupted => return ERR, // EINTR
+    };
+    if status_ptr != 0 {
+        if let Some(out) = user_bytes_mut(status_ptr, 4) {
+            out.copy_from_slice(&(status as i32).to_le_bytes());
         }
-        process::WaitResult::StillRunning => 0,
-        process::WaitResult::NoChildren => ERR, // ECHILD
     }
+    child as u64
 }
 
-/// SYS_KILL: Terminate a process by PID
-fn sys_kill(pid: u64) -> u64 {
+/// SYS_KILL: (pid, sig). pid > 0: one process; pid < 0: process group -pid;
+/// pid == 0: the caller's own group.
+fn sys_kill(pid: i64, sig: u64) -> u64 {
+    if sig >= crate::signal::NSIG as u64 { return ERR; }
+    let target = if pid == 0 {
+        match with_current(|p| p.pgid) { Some(g) => -(g as i64), None => return ERR }
+    } else {
+        pid
+    };
     let (creds, _) = crate::fs::current_context();
-    match process::kill(pid as usize, creds) {
+    match crate::signal::send(target, sig as u8, creds) {
         Ok(_) => 0,
         Err(_) => ERR,
     }
+}
+
+/// SYS_SETPGID: (pid, pgid). pid 0 = caller; pgid 0 = use the target's PID.
+/// Only the caller itself or one of its children may be moved.
+fn sys_setpgid(pid: u64, pgid: u64) -> u64 {
+    let me = process::current_pid();
+    let target = if pid == 0 { me } else { pid as usize };
+    let pgid = if pgid == 0 { target } else { pgid as usize };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut table = PROCESS_TABLE.lock();
+        match table.iter_mut().find(|p| p.pid == target && (p.pid == me || p.ppid == me)) {
+            Some(p) => { p.pgid = pgid; 0 }
+            None => ERR,
+        }
+    })
+}
+
+/// SYS_GETPGID: (pid), 0 = caller
+fn sys_getpgid(pid: u64) -> u64 {
+    let target = if pid == 0 { process::current_pid() } else { pid as usize };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        PROCESS_TABLE.lock().iter().find(|p| p.pid == target).map_or(ERR, |p| p.pgid as u64)
+    })
 }
 
 /// SYS_SETUID / SYS_SETGID: only root may change identity.

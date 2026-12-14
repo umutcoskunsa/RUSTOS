@@ -26,7 +26,10 @@ int     getgid(void);
 int     setuid(int uid);
 int     setgid(int gid);
 int     sched_yield(void);
-int     kill(int pid);
+int     setpgid(int pid, int pgid);
+int     getpgid(int pid);
+int     tcsetpgrp(int fd, int pgid);
+int     tcgetpgrp(int fd);
 void    _exit(int status) __attribute__((noreturn));
 
 /* MYNEWOS specific */

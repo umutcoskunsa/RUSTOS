@@ -10,7 +10,9 @@ Usage:
     tools/smoke_test.py "ps" "run hello.elf" # run ad-hoc commands, print output
 
 Each step waits for a regex in the serial output that appears *after* the
-command was sent. The full serial log is written to build/serial.log.
+command was sent. A step without a command checks the output since the
+previous command instead. Commands "^C" and "^Z" type the control character
+alone. The full serial log is written to build/serial.log.
 """
 import os
 import re
@@ -54,6 +56,23 @@ DEFAULT_SUITE = [
     ("waittest", r"WAITTEST: PASS", 30),
     ("forktest", r"FORKTEST: PASS", 30),
     ("memtest", r"MEMTEST: PASS", 60),
+    ("sigtest", r"SIGTEST: PASS", 60),
+    # Job control: Ctrl-C reaches a foreground job that never makes syscalls
+    ("spin", r"spin: running", 10),
+    ("^C", r"\n/\$ $", 10),
+    ("echo after ctrl-c", r"\nafter ctrl-c", 10),
+    # Ctrl-Z stops it; bg/fg resume it
+    ("spin", r"spin: running", 10),
+    ("^Z", r"\[1\]\+ Stopped  spin", 10),
+    ("jobs", r"\[1\]  Stopped  spin", 10),
+    ("bg", r"\[1\] spin &", 10),
+    ("jobs", r"\[1\]  Running  spin", 10),
+    ("fg", r"\nspin\r?\n", 10),
+    ("^C", r"\n/\$ $", 10),
+    ("spin &", r"\[1\] \d+", 10),
+    ("kill %1", r"/\$ ", 10),
+    ("echo sync", r"\nsync", 10),
+    (None, r"\[1\]  Done +spin &", 10),
     ("ls | cat", r"WAITTEST\.ELF", 15),
     ("echo saved to fat32 > out.txt", PROMPT, 15),
     ("cat out.txt", r"saved to fat32", 10),
@@ -82,6 +101,9 @@ DEFAULT_SUITE = [
     ("exit", r"\n> $", 20),
     ("su 0", r"Switched to UID 0", 10),
 ]
+
+
+CONTROL = {"^C": b"\x03", "^Z": b"\x1a"}
 
 
 class Serial:
@@ -117,6 +139,10 @@ class Serial:
         return None
 
     def send(self, line):
+        if line in CONTROL:
+            self.proc.stdin.write(CONTROL[line])
+            self.proc.stdin.flush()
+            return
         # The shell maps CR to newline; type slowly so the 16550 FIFO never overflows
         for ch in line + "\r":
             self.proc.stdin.write(ch.encode())
@@ -134,16 +160,22 @@ def main():
     ser = Serial(proc)
     passed = 0
     failures = 0
+    last_start = 0
     try:
-        for cmd, expect, timeout in steps:
+        for i, (cmd, expect, timeout) in enumerate(steps):
             start = ser.mark()
             if cmd is not None:
                 # Wait until the shell is idle at a prompt before typing
-                ser.wait_for(PROMPT, max(0, start - 16), 5)
+                # (a control character goes to the running foreground job)
+                if cmd not in CONTROL:
+                    ser.wait_for(PROMPT, max(0, start - 16), 5)
                 start = ser.mark()
                 ser.send(cmd)
+                last_start = start
+            elif i > 0:
+                start = last_start  # check the previous command's output
             m = ser.wait_for(expect, start, timeout)
-            label = cmd if cmd is not None else "<boot>"
+            label = cmd if cmd is not None else ("<boot>" if i == 0 else "  (same output)")
             if m:
                 passed += 1
                 print(f"PASS  {label:28} -> {m.group(0)!r}")

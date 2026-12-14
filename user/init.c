@@ -7,9 +7,15 @@
  */
 #include <stdio.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/wait.h>
 
 int main(void) {
+    /* Like a real init, ignore terminal signals: Ctrl-C must never kill PID 1.
+       (The shell inherits this and resets it for the jobs it starts.) */
+    signal(SIGINT, SIG_IGN);
+    signal(SIGTSTP, SIG_IGN);
+    signal(SIGQUIT, SIG_IGN);
     printf("init: starting user shell (PID %d)\n", getpid());
 
     int sh = fork();

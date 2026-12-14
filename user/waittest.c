@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/wait.h>
 
 static int failures = 0;
@@ -73,7 +74,7 @@ int main(void) {
         for (;;) sched_yield();
     }
     spin(5);
-    check(kill(victim) == 0, "kill");
+    check(kill(victim, SIGKILL) == 0, "kill");
     check(waitpid(victim, &status, 0) == victim, "reap killed child");
     check(WIFSIGNALED(status) && WTERMSIG(status) == 9, "killed by signal 9");
 

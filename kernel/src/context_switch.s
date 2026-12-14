@@ -54,6 +54,9 @@
     iretq
 .endm
 
+# Before resuming a Ring 3 context, signal_return_hook (signal.rs) may rewrite
+# the frame to enter a signal handler. The frame is 16-byte aligned there.
+#
 # Frame is 6 values (48 bytes) + 15 GPRs (120 bytes) = 168 bytes.
 # [rsp + 136] = RIP, [rsp + 144] = CS (after r15..rax, sentinel, error code):
 # if CS.RPL is 3 we came from Ring 3 and
@@ -72,6 +75,8 @@ timer_interrupt_handler_asm:
     mov rsp, rax
     test qword ptr [rsp + 144], 3
     jz .Ltimer_skip_swap_exit
+    mov rdi, rsp
+    call signal_return_hook
     swapgs
 .Ltimer_skip_swap_exit:
     RESTORE_CONTEXT
@@ -88,6 +93,17 @@ yield_handler_asm:
     mov rsp, rax
     test qword ptr [rsp + 144], 3
     jz .Lyield_skip_swap_exit
+    mov rdi, rsp
+    call signal_return_hook
     swapgs
 .Lyield_skip_swap_exit:
+    RESTORE_CONTEXT
+
+# return_to_user(frame: *const InterruptFrame) -> !
+# Resume a Ring 3 context from a complete register frame (used by
+# rt_sigreturn, which must restore rcx/r11 too, so it cannot use sysret).
+.global return_to_user
+return_to_user:
+    mov rsp, rdi
+    swapgs
     RESTORE_CONTEXT

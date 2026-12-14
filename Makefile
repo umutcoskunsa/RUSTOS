@@ -8,7 +8,7 @@ QEMU_FLAGS=-fda $(BUILD_DIR)/main_floppy.img -hda $(BUILD_DIR)/disk.img -hdb $(B
 
 # User-space programs bundled onto the FAT32 disk
 USER_RS=hello loop parent child
-USER_C=hello_c iotest keytest init sh ls cat echo wc waittest forktest crash memtest
+USER_C=hello_c iotest keytest init sh ls cat echo wc spin waittest forktest crash memtest sigtest
 USER_ELFS=$(addprefix $(BUILD_DIR)/,$(addsuffix .elf,$(USER_RS) $(USER_C)))
 
 # DOOM is optional: it is only built when the doomgeneric port sources are present
@@ -35,9 +35,11 @@ $(BUILD_DIR)/main_floppy.img: $(BUILD_DIR)/main.bin $(BUILD_DIR)/stage2.bin $(BU
 	mcopy -i $(BUILD_DIR)/main_floppy.img $(BUILD_DIR)/stage2.bin ::STAGE2.BIN
 	mcopy -i $(BUILD_DIR)/main_floppy.img $(BUILD_DIR)/KERNEL.BIN ::KERNEL.BIN
 
+# Short diagnostics: the pinned nightly rustc can crash (ICE) while rendering
+# full code-snippet errors, which hides the real error message.
 $(BUILD_DIR)/KERNEL.BIN:
 	mkdir -p $(BUILD_DIR)
-	cd kernel && PATH="$$HOME/.cargo/bin:$$PATH" RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -A warnings" cargo build --target x86_64-unknown-none --release
+	cd kernel && PATH="$$HOME/.cargo/bin:$$PATH" RUSTFLAGS="-C link-arg=-Tlinker.ld -C relocation-model=static -A warnings" cargo build --target x86_64-unknown-none --release --message-format=short
 	objcopy -O binary kernel/target/x86_64-unknown-none/release/kernel $(BUILD_DIR)/KERNEL.BIN
 
 $(BUILD_DIR)/main.bin: $(SRC_DIR)/main.asm

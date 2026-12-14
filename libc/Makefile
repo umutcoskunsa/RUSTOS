@@ -7,7 +7,7 @@ AR = x86_64-linux-gnu-ar
 CFLAGS = -Wall -Wextra -ffreestanding -nostdlib -Iinclude -mcmodel=large -fno-stack-protector -mno-red-zone
 ASFLAGS = -f elf64
 
-SRCS = src/malloc.c src/string.c src/stdio.c src/stdlib.c src/math.c
+SRCS = src/malloc.c src/string.c src/stdio.c src/stdlib.c src/math.c src/signal.c
 ASMS = src/syscall.S
 
 OBJS = $(SRCS:.c=.o) $(ASMS:.S=.o)
